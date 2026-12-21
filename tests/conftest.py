@@ -20,6 +20,7 @@ def test_settings() -> Settings:
         debug=False,
         database_url="postgresql+asyncpg://test:test@localhost:5432/test_db",
         redis_url="redis://localhost:6379/15",
+        jwt_secret="unit-test-jwt-secret-key-at-least-32-chars",
     )
 
 
@@ -27,6 +28,7 @@ def test_settings() -> Settings:
 def app(test_settings: Settings) -> FastAPI:
     """Create a FastAPI test app with mock DB and Redis handles on app.state."""
     application = create_app(test_settings)
+    application.state.settings = test_settings
     application.state.db_engine = MagicMock()
     application.state.redis_client = AsyncMock()
     return application

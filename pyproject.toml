@@ -7,7 +7,7 @@ name = "tomato-live-backend"
 version = "0.1.0"
 description = "Tomato Live — food delivery dispatch and live tracking backend"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0,<1.0.0",
     "uvicorn[standard]>=0.32.0,<1.0.0",
@@ -18,6 +18,9 @@ dependencies = [
     "alembic>=1.14.0,<2.0.0",
     "redis>=5.2.0,<6.0.0",
     "groq>=0.13.0,<1.0.0",
+    "pyjwt>=2.9.0,<3.0.0",
+    "argon2-cffi>=23.1.0,<26.0.0",
+    "email-validator>=2.2.0,<3.0.0",
 ]
 
 [project.optional-dependencies]
@@ -34,6 +37,9 @@ include = ["app*"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+markers = [
+    "integration: requires live PostgreSQL 16 and Redis 7 (set RUN_INTEGRATION_TESTS=1)",
+]
 filterwarnings = [
     "ignore::DeprecationWarning",
 ]

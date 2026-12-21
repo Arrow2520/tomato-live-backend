@@ -27,14 +27,28 @@ _HTTP_STATUS_CODES: dict[int, str] = {
 class AppError(Exception):
     """Domain or infrastructure error mapped to the standard API error envelope."""
 
-    def __init__(self, *, status_code: int, code: str, message: str) -> None:
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        code: str,
+        message: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.headers = headers
 
 
-def error_response(*, status_code: int, code: str, message: str) -> JSONResponse:
+def error_response(
+    *,
+    status_code: int,
+    code: str,
+    message: str,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
     """Build a JSONResponse adhering to the project's standard error structure."""
     return JSONResponse(
         status_code=status_code,
@@ -44,6 +58,7 @@ def error_response(*, status_code: int, code: str, message: str) -> JSONResponse
                 "message": message,
             }
         },
+        headers=headers,
     )
 
 
@@ -66,6 +81,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=exc.status_code,
             code=exc.code,
             message=exc.message,
+            headers=exc.headers,
         )
 
     @app.exception_handler(RequestValidationError)
@@ -91,6 +107,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=exc.status_code,
             code=code,
             message=message,
+            headers=dict(exc.headers) if exc.headers else None,
         )
 
     @app.exception_handler(Exception)

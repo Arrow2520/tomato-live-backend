@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.auth import router as auth_router
+from app.api.eval import router as eval_router
 from app.api.health import router as health_router
 from app.config import Settings, get_settings
 from app.core.exceptions import register_exception_handlers
@@ -52,9 +54,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
+    application.state.settings = resolved_settings
     application.add_middleware(RequestIDMiddleware)
     register_exception_handlers(application)
     application.include_router(health_router)
+    application.include_router(auth_router)
+    application.include_router(eval_router)
 
     return application
 

@@ -37,24 +37,15 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    # Application settings (including JWT_SECRET) load from the gitignored .env file
+    # when present so stale host shell variables do not silently override local config.
     env_file:
       - path: .env
         required: false
+    # Only container-network service addresses are overridden here.
     environment:
-      APP_ENV: ${APP_ENV:-development}
-      DEBUG: ${DEBUG:-false}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato}:${POSTGRES_PASSWORD:-tomato}@postgres:5432/${POSTGRES_DB:-tomato_live}
       REDIS_URL: redis://redis:6379/0
-      JWT_SECRET: ${JWT_SECRET:-dev-insecure-jwt-secret-change-me}
-      JWT_ACCESS_TOKEN_EXPIRE_MINUTES: ${JWT_ACCESS_TOKEN_EXPIRE_MINUTES:-60}
-      ENABLE_EVAL_ENDPOINTS: ${ENABLE_EVAL_ENDPOINTS:-false}
-      PAYMENT_WEBHOOK_SECRET: ${PAYMENT_WEBHOOK_SECRET:-dev-insecure-webhook-secret-change-me}
-      PAYMENT_WEBHOOK_TOLERANCE_SECONDS: ${PAYMENT_WEBHOOK_TOLERANCE_SECONDS:-300}
-      DISPATCH_RADIUS_KM: ${DISPATCH_RADIUS_KM:-5.0}
-      OFFER_EXPIRY_SECONDS: ${OFFER_EXPIRY_SECONDS:-30}
-      RIDER_OFFLINE_TIMEOUT_SECONDS: ${RIDER_OFFLINE_TIMEOUT_SECONDS:-60}
-      GROQ_API_KEY: ${GROQ_API_KEY:-}
-      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
     ports:
       - "8000:8000"
     depends_on:

@@ -1,0 +1,62 @@
+"""FastAPI application factory and lifespan management."""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app.api.health import router as health_router
+from app.config import Settings, get_settings
+from app.core.exceptions import register_exception_handlers
+from app.core.logging import configure_logging
+from app.core.middleware import RequestIDMiddleware
+from app.database import close_db, init_db
+from app.redis_client import close_redis, init_redis
+
+logger = logging.getLogger(__name__)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Create and configure the FastAPI application instance."""
+    resolved_settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        configure_logging(debug=resolved_settings.debug)
+        app.state.settings = resolved_settings
+        logger.info(
+            "Starting Tomato Live API",
+            extra={
+                "app_env": resolved_settings.app_env,
+                "version": resolved_settings.app_version,
+                "eval_endpoints_enabled": resolved_settings.enable_eval_endpoints,
+            },
+        )
+        init_db(app, resolved_settings)
+        init_redis(app, resolved_settings)
+        try:
+            yield
+        finally:
+            logger.info("Shutting down Tomato Live API")
+            await close_redis(app)
+            await close_db(app)
+
+    application = FastAPI(
+        title=resolved_settings.app_name,
+        description="Production-oriented food delivery dispatch and live tracking backend.",
+        version=resolved_settings.app_version,
+        docs_url="/docs",
+        redoc_url="/redoc",
+        openapi_url="/openapi.json",
+        lifespan=lifespan,
+    )
+
+    application.add_middleware(RequestIDMiddleware)
+    register_exception_handlers(application)
+    application.include_router(health_router)
+
+    return application
+
+
+app = create_app()

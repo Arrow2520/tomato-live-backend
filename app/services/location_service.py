@@ -27,6 +27,39 @@ def rider_location_key(rider_id: UUID) -> str:
     return f"rider:{rider_id}:location"
 
 
+async def update_rider_location(
+    redis_client: Redis,
+    rider_id: UUID,
+    lat: float,
+    lng: float,
+    *,
+    offline_timeout_seconds: int,
+) -> datetime:
+    """Atomically update a rider's GEO coordinate, latest location hash, and presence TTL.
+
+    Uses a server-generated UTC timestamp. Safe extension point for Phase 5 SSE publishing.
+    """
+    last_seen = datetime.now(tz=UTC)
+    loc_key = rider_location_key(rider_id)
+
+    async with redis_client.pipeline(transaction=True) as pipe:
+        # Redis GEO requires (longitude, latitude, member) order.
+        pipe.geoadd(RIDERS_GEO_KEY, (lng, lat, str(rider_id)))
+        pipe.set(rider_online_key(rider_id), "1", ex=offline_timeout_seconds)
+        pipe.hset(
+            loc_key,
+            mapping={
+                "lat": str(lat),
+                "lng": str(lng),
+                "last_seen": last_seen.isoformat(),
+            },
+        )
+        pipe.expire(loc_key, LOCATION_RETENTION_SECONDS)
+        await pipe.execute()
+
+    return last_seen
+
+
 async def seed_rider_locations(
     redis_client: Redis,
     locations: Sequence[tuple[UUID, float, float]],
@@ -42,7 +75,6 @@ async def seed_rider_locations(
         return
 
     last_seen = datetime.now(tz=UTC).isoformat()
-    # Flat sequence required by redis-py geoadd: (lng1, lat1, member1, ...)
     geo_values: list[float | str] = []
     for rider_id, lat, lng in locations:
         geo_values.extend((lng, lat, str(rider_id)))
@@ -62,6 +94,62 @@ async def seed_rider_locations(
             )
             pipe.expire(loc_key, LOCATION_RETENTION_SECONDS)
         await pipe.execute()
+
+
+async def is_rider_online(redis_client: Redis, rider_id: UUID) -> bool:
+    """Check whether a rider currently holds a valid non-expired online presence key."""
+    return bool(await redis_client.exists(rider_online_key(rider_id)))
+
+
+async def find_nearby_online_riders(
+    redis_client: Redis,
+    *,
+    lat: float,
+    lng: float,
+    radius_km: float,
+) -> list[tuple[UUID, float]]:
+    """Return all online riders within `radius_km`, ordered deterministically by distance.
+
+    Does not apply an arbitrary result cap so unavailable closer riders never hide
+    eligible riders further inside the search radius. Presence is verified via a single
+    batched MGET call. Stale GEO entries are intentionally left untouched to avoid
+    deleting a concurrently refreshed rider.
+    """
+    raw_results = await redis_client.geosearch(
+        RIDERS_GEO_KEY,
+        longitude=lng,
+        latitude=lat,
+        radius=radius_km,
+        unit="km",
+        sort="ASC",
+        withdist=True,
+    )
+    if not raw_results:
+        return []
+
+    parsed: list[tuple[UUID, float]] = []
+    for item in raw_results:
+        member_raw, dist_raw = item[0], item[1]
+        try:
+            rider_id = UUID(str(member_raw))
+            distance_km = float(dist_raw)
+        except (ValueError, TypeError):
+            continue
+        parsed.append((rider_id, distance_km))
+
+    if not parsed:
+        return []
+
+    presence_keys = [rider_online_key(rider_id) for rider_id, _ in parsed]
+    presence_values = await redis_client.mget(presence_keys)
+
+    online_candidates = [
+        (rider_id, distance_km)
+        for (rider_id, distance_km), online_flag in zip(parsed, presence_values, strict=True)
+        if online_flag is not None
+    ]
+    online_candidates.sort(key=lambda pair: (pair[1], str(pair[0])))
+    return online_candidates
 
 
 async def remove_rider_locations(

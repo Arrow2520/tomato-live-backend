@@ -1,5 +1,6 @@
 """Environment-based application configuration."""
 
+import math
 from functools import lru_cache
 from typing import Literal
 
@@ -8,6 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_INSECURE_JWT_SECRET = "dev-insecure-jwt-secret-change-me"
 DEFAULT_INSECURE_WEBHOOK_SECRET = "dev-insecure-webhook-secret-change-me"
+EVAL_PAYMENT_WEBHOOK_SECRET = "whsec_aiopen_r2_test"
 
 _DISALLOWED_PROD_JWT_SECRETS = frozenset(
     {
@@ -23,6 +25,7 @@ _DISALLOWED_PROD_WEBHOOK_SECRETS = frozenset(
     {
         "",
         DEFAULT_INSECURE_WEBHOOK_SECRET,
+        EVAL_PAYMENT_WEBHOOK_SECRET.lower(),
         "change-me-in-production",
         "secret",
         "changeme",
@@ -51,7 +54,7 @@ class Settings(BaseSettings):
 
     # Application metadata & runtime mode
     app_name: str = "Tomato Live API"
-    app_version: str = "0.2.0"
+    app_version: str = "0.5.0"
     app_env: Literal["development", "staging", "production", "test"] = "development"
     debug: bool = False
 
@@ -75,6 +78,19 @@ class Settings(BaseSettings):
     dispatch_radius_km: float = Field(default=5.0, gt=0)
     offer_expiry_seconds: int = Field(default=30, gt=0)
     rider_offline_timeout_seconds: int = Field(default=60, gt=0)
+    offer_retry_cooldown_seconds: int = Field(default=60, ge=0)
+    dispatch_worker_concurrency: int = Field(default=8, gt=0)
+    dispatch_poll_interval_seconds: float = Field(default=0.25, gt=0)
+    dispatch_lease_seconds: int = Field(default=15, gt=0)
+    dispatch_no_rider_retry_seconds: float = Field(default=2.0, gt=0)
+    dispatch_error_backoff_seconds: float = Field(default=2.0, gt=0)
+
+    # Live tracking & ETA estimation
+    eta_average_speed_kmh: float = Field(default=20.0, gt=0)
+    eta_road_distance_factor: float = Field(default=1.3, ge=1.0)
+    eta_pickup_buffer_seconds: int = Field(default=120, ge=0)
+    sse_heartbeat_seconds: float = Field(default=15.0, gt=0)
+    tracking_reconcile_interval_seconds: float = Field(default=5.0, gt=0)
 
     # Groq LLM configuration (optional)
     groq_api_key: str | None = None
@@ -85,6 +101,18 @@ class Settings(BaseSettings):
     def _empty_string_to_none(cls, value: str | None) -> str | None:
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator(
+        "eta_average_speed_kmh",
+        "eta_road_distance_factor",
+        "sse_heartbeat_seconds",
+        "tracking_reconcile_interval_seconds",
+    )
+    @classmethod
+    def _ensure_finite_float(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("Configuration value must be finite.")
         return value
 
     @field_validator("jwt_algorithm")
@@ -108,9 +136,18 @@ class Settings(BaseSettings):
                     "JWT_SECRET must be set to a strong unique secret "
                     f"(at least {_MIN_PROD_JWT_SECRET_LENGTH} characters) in production."
                 )
-            if self.payment_webhook_secret.strip().lower() in _DISALLOWED_PROD_WEBHOOK_SECRETS:
+            stripped_webhook = self.payment_webhook_secret.strip()
+            allowed_eval_secret = (
+                self.enable_eval_endpoints and stripped_webhook == EVAL_PAYMENT_WEBHOOK_SECRET
+            )
+            if (
+                not allowed_eval_secret
+                and stripped_webhook.lower() in _DISALLOWED_PROD_WEBHOOK_SECRETS
+            ):
                 raise ValueError(
-                    "PAYMENT_WEBHOOK_SECRET must be set to a non-default secret in production."
+                    "PAYMENT_WEBHOOK_SECRET must be set to a non-default secret in production "
+                    "(the public evaluation secret is permitted only when "
+                    "ENABLE_EVAL_ENDPOINTS=true)."
                 )
         return self
 

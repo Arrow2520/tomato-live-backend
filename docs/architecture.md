@@ -1,66 +1,116 @@
 # Tomato Live — Architecture Decisions
 
-This document captures key architectural and security decisions made across implementation phases.
+This document captures key architectural and security decisions across all implementation phases.
 
 ---
 
 ## Phase 1 — Foundation
 
-- **Modular monolith + separate async worker:** HTTP API routes live in `app/api/`, business logic in `app/services/`, data access in `app/repositories/`, and ORM models in `app/models/`. The asynchronous dispatch worker will live under `app/workers/` as a separate process in a later phase.
-- **Pure ASGI request ID middleware:** `RequestIDMiddleware` avoids Starlette's `BaseHTTPMiddleware` buffering so future SSE live tracking endpoints stream incrementally without interference.
-- **Consistent error envelope:** All error responses (`AppError`, `RequestValidationError`, `StarletteHTTPException`, and unexpected `500` errors) emit `{"error": {"code": "...", "message": "..."}}`.
-- **PostgreSQL authoritative, Redis ephemeral:** Orders, payments, assignments, rider capacity, and durable dispatch jobs live in PostgreSQL. Rider coordinates, online presence, and real-time tracking state live in Redis.
+- **Modular monolith + separate async worker:** HTTP API routes live in `app/api/`, domain logic in `app/services/`, data access in `app/repositories/`, ORM models in `app/models/`, and the standalone dispatch worker in `app/workers/`.
+- **Pure ASGI request ID middleware:** `RequestIDMiddleware` avoids `BaseHTTPMiddleware` buffering so future SSE live tracking endpoints stream incrementally.
+- **Consistent error envelope:** All errors return `{"error": {"code": "...", "message": "..."}}`.
+- **PostgreSQL authoritative, Redis ephemeral:** Orders, payments, offers, assignments, rider capacity, and durable dispatch jobs live in PostgreSQL. Rider coordinates, online presence, and real-time tracking state live in Redis.
 
 ## Phase 2 — Identity, Auth, RBAC & Evaluation Actors
 
-### Shared Primary Keys for Actor Profiles
+- **Shared primary keys:** `restaurant_profiles`, `rider_profiles`, and `customer_profiles` use `user_id` as both PK and FK to `users.id`.
+- **Canonical roles (`StrEnum`):** `CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN` across DB enum, JWT claims, and JSON responses.
+- **Environment precedence:** explicit kwargs > process env vars > gitignored `.env` > defaults in `app/config.py`. Docker Compose `api` and `worker` load `.env` via `env_file` and override only `DATABASE_URL` and `REDIS_URL`.
 
-`restaurant_profiles`, `rider_profiles`, and `customer_profiles` use `user_id` as both primary key and foreign key to `users.id` (`ON DELETE CASCADE`).
+## Phase 3 — Orders, Payments & Durable Dispatch Queue
 
-- An actor's `users.id` UUID is simultaneously their public customer, restaurant, or rider ID.
-- Eliminates ID-translation mismatches between JWT `sub` claims, RBAC ownership checks, and evaluation contracts (`POST /api/eval/actors`).
+- **Exact money representation:** INR decimal unit stored as `NUMERIC(12, 2)`, compared in `Decimal`, serialized as JSON numbers (`500`, `500.5`).
+- **Concurrency-safe idempotency:** Customer-scoped unique `(customer_id, idempotency_key)` with atomic `INSERT ... ON CONFLICT DO NOTHING RETURNING *`.
+- **State machine & payment gate:** `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` (plus cancellation rules and terminal `DELIVERED`/`CANCELLED`). Paid cancelled orders retain `payment_status = SUCCEEDED` (refunds out of mock scope).
+- **Webhook security:** Raw-byte HMAC-SHA256 verification (`X-Signature: t=...,v1=...`), `hmac.compare_digest`, `300s` drift tolerance, `provider_event_id` replay protection. `whsec_aiopen_r2_test` is permitted in production only when `ENABLE_EVAL_ENDPOINTS=true`.
 
-### Canonical Role Representation
+## Phase 4 — Rider Location, Dispatch Worker, Offers & Capacity
 
-`UserRole` uses uppercase string values across PostgreSQL enum (`user_role`), JWT `role` claims, and JSON API responses:
+### Redis Geospatial Location & Presence
 
-- `CUSTOMER`
-- `RESTAURANT`
-- `RIDER`
-- `ADMIN`
+- `POST /api/riders/{id}/location` updates `riders:geo` (`(lng, lat, rider_uuid)`), `rider:{id}:online` (TTL `RIDER_OFFLINE_TIMEOUT_SECONDS`, default `60s`), and `rider:{id}:location` (`lat`, `lng`, server UTC `last_seen`, 24h retention TTL) in one Redis `MULTI`/`EXEC` pipeline.
+- Riders without a valid `rider:{id}:online` key are always treated as offline even if stale coordinates remain in `riders:geo`. Stale GEO entries are never deleted opportunistically to avoid racing against concurrent location pings.
+- `GEOSEARCH` returns all candidates within `DISPATCH_RADIUS_KM` (default `5.0` km) with no arbitrary result cap, followed by a single batched `MGET` for online presence.
 
-### No Persistent Rider Capacity Counter or Live Coordinates in PostgreSQL
+### Authoritative Capacity Semantics
 
-- `rider_profiles` stores only immutable/configured `capacity` (positive integer).
-- Active load / remaining capacity will be computed authoritatively from active assignment and pending offer rows inside PostgreSQL transactions during the dispatch phase—never from a mutable counter that can drift under concurrency.
-- Live rider coordinates and online presence are never written repeatedly to PostgreSQL; they live in Redis.
+No persistent capacity counter column exists. Capacity is computed under a `rider_profiles` row lock:
 
-### Password Hashing & JWT Verification
+```text
+available_capacity = rider.capacity - active_assigned_orders - unexpired_pending_offers
+```
 
-- Passwords are hashed with **Argon2id** via `argon2-cffi`, executed off the asyncio event loop (`anyio.to_thread.run_sync`).
-- Access tokens use **PyJWT** with explicit algorithm restriction (`HS256` only), required claims (`sub`, `role`, `iat`, `exp`), and signature/expiry verification.
-- `get_current_user` always re-checks the authoritative PostgreSQL `users` record to confirm existence, `is_active = true`, and role agreement with the token claim.
-- Production mode (`APP_ENV=production`) fails fast on startup if `JWT_SECRET` is a known placeholder or shorter than 32 characters, or if `PAYMENT_WEBHOOK_SECRET` is a default placeholder.
+- **Active assigned orders:** orders with `rider_id = rider.id` and `status IN ('READY', 'PICKED_UP')`.
+- **Unexpired pending offers:** offers with `rider_id = rider.id`, `status = 'PENDING'`, and `expires_at > clock_timestamp()`.
+- Accepting a valid pending offer converts that existing reserved slot into an active assignment (`active_orders + unexpired_pending_offers <= rider.capacity` — never double-counted).
+- Cancelling an order atomically cancels its dispatch job and any `PENDING` offer; reaching `DELIVERED` or `CANCELLED` releases active capacity automatically.
 
-### Environment Variable Precedence
+### Strict PostgreSQL Locking Protocol
 
-1. Explicit `Settings(...)` kwargs (used in isolated tests)
-2. Process environment variables
-3. Local gitignored `.env` file
-4. Defaults in `app/config.py`
+Every operation touching order/dispatch/rider/offer state acquires row locks in the exact same order:
 
-In `docker-compose.yml`, the `api` service intentionally loads application settings from `.env` via `env_file` (with `required: false`) and only overrides `DATABASE_URL` and `REDIS_URL` for container-network DNS (`postgres`, `redis`). This avoids silently overriding `.env` secrets with stale ambient host shell variables such as `JWT_SECRET`.
+1. `orders`
+2. `dispatch_jobs` (when applicable)
+3. `rider_profiles` (when applicable)
+4. `offers` (when applicable)
 
-### Evaluation Actor Provisioning & Non-Atomicity Across Stores
+- Queue claiming (`SELECT ... FROM dispatch_jobs ... FOR UPDATE SKIP LOCKED`) executes in a **separate short transaction** and commits its lease (`lease_token`, `lease_expires_at`, `attempts + 1`) **before** any order-level lock is acquired.
+- All deadline checks (offer expiration, lease validity, cooldowns) use PostgreSQL `clock_timestamp()` **after** acquiring locks—never transaction-start `now()`.
+- If a candidate fails capacity/cooldown rechecks under its rider lock, the transaction rolls back immediately before attempting the next candidate (never accumulating multiple rider locks in one transaction).
+- When expiring an offer, the worker commits the `EXPIRED` update to release all row locks before selecting the next candidate (retaining the logical job lease for recovery safety).
 
-- `POST /api/eval/actors` is gated behind `ENABLE_EVAL_ENDPOINTS=true` and returns HTTP `404` when disabled.
-- When enabled, it requires no pre-existing token (intentional exception for automated evaluation), never creates `ADMIN` accounts, and stores `password_hash = NULL` so evaluation accounts cannot use password login.
-- PostgreSQL and Redis do **not** share a distributed atomic transaction. Provisioning flushes actors inside a PostgreSQL transaction, batch-seeds Redis rider locations via a `MULTI`/`EXEC` pipeline, and then commits PostgreSQL. If Redis seeding fails, PostgreSQL rolls back cleanly. If PostgreSQL commit fails afterward, seeded Redis keys are cleaned up on a best-effort basis.
+### Offer Timeout, Cooldown & Reassignment
 
-### Redis Location Key Conventions
+- Default offer TTL: `OFFER_EXPIRY_SECONDS=30` (measured from `clock_timestamp()` at offer creation).
+- Default retry cooldown: `OFFER_RETRY_COOLDOWN_SECONDS=60` (prevents immediately re-offering an expired order to the same unresponsive rider, while preferring never-offered riders first and allowing eventual retry when no other riders exist).
+- PostgreSQL partial unique indexes guarantee at most one `PENDING` offer and at most one `ACCEPTED` offer per order.
+- `GET /api/riders/{id}/offers` filters `expires_at > clock_timestamp()` directly, hiding expired offers immediately even before the worker marks them `EXPIRED`.
+- Repeated acceptance of an already-`ACCEPTED` offer by the legitimate assigned rider returns the order idempotently (`200`). Stale/expired offers can never overwrite a newer assignment.
 
-| Key Pattern | Type | Order / Fields | TTL / Retention |
-| --- | --- | --- | --- |
-| `riders:geo` | Sorted Set (GEO) | `(longitude, latitude, rider_uuid)` | Persistent index (updated/pruned by location/dispatch services) |
-| `rider:{id}:online` | String | `"1"` | `RIDER_OFFLINE_TIMEOUT_SECONDS` (default `60s`) |
-| `rider:{id}:location` | Hash | `lat`, `lng`, `last_seen` (UTC ISO-8601) | `86400s` (24 hours for diagnostics/recovery) |
+### Known Limitations
+
+- There is no `ASSIGNED` order status; assignment is represented by `order.rider_id` and `order.assigned_at` while the order stays `READY` until `PICKED_UP`.
+- Going offline after assignment does not automatically reassign already-assigned or picked-up orders (it affects future offers only).
+- Redis unavailability during dispatch or offer acceptance fails closed (rescheduling dispatch jobs with backoff or returning `503` on acceptance).
+- PostgreSQL and Redis do not share a distributed transaction across `POST /api/eval/actors` (handled with best-effort cleanup).
+- Live SSE tracking, ETA computation, and Groq AI support are deferred to later phases.
+
+## Phase 5 — Live SSE Tracking, Redis Pub/Sub & ETA Estimation
+
+### Zero Held Database Connections During Streaming
+
+`GET /api/orders/{id}/track` intentionally avoids FastAPI's yield-based `get_db_session` and `get_current_user` dependencies. Instead, `authorize_tracking_stream()` validates the bearer JWT, user status/role, order existence, and ownership inside a **short-lived session that closes before `StreamingResponse` starts**. Every subsequent snapshot refresh/reconciliation opens and closes its own short-lived session.
+
+### Subscribe-Before-Snapshot Ordering
+
+1. Subscribe to Redis Pub/Sub channel `order:{order_id}:tracking` **before** fetching the initial snapshot (eliminating any snapshot-to-subscription race).
+2. Immediately emit `event: snapshot`.
+3. Refresh the trusted snapshot from PostgreSQL + Redis on every Pub/Sub signal, and periodically every `TRACKING_RECONCILE_INTERVAL_SECONDS` (default `5s`) even when no signals arrive (recovering missed notifications and detecting offline rider transitions).
+4. Emit `: heartbeat` comments every `SSE_HEARTBEAT_SECONDS` (default `15s`).
+5. Terminate cleanly on client disconnect, JWT expiration (`event: auth_expired`), PostgreSQL outage (`event: tracking_unavailable`), or terminal status (`DELIVERED`/`CANCELLED` after emitting the final snapshot).
+
+### Post-Commit Redis Pub/Sub Signals
+
+- Channel naming: `order:{order_id}:tracking`.
+- Published **only after PostgreSQL commit**: `payment_update`, `status_update`, `rider_assigned`.
+- Rider location pings publish `location_update` only to the rider's active assigned orders (`READY`, `PICKED_UP`), never to unrelated customers or completed/cancelled orders.
+- Pub/Sub payloads are minimal refresh signals—never authoritative state—and failures are logged without failing committed DB mutations or location pings.
+
+### ETA Formula & Assumptions
+
+Uses Haversine great-circle distance with configurable multipliers (no external routing/traffic APIs):
+
+- `PLACED` / `ACCEPTED` → `eta_seconds=null`, `eta_reason="AWAITING_PREPARATION"`
+- `READY` (unassigned) → `eta_seconds=null`, `eta_reason="AWAITING_RIDER"`
+- `READY` (online assigned rider) → `round(((d(rider, pickup) + d(pickup, delivery)) * road_factor / speed_kmh) * 3600) + pickup_buffer_seconds`
+- `PICKED_UP` (online assigned rider) → `round((d(rider, delivery) * road_factor / speed_kmh) * 3600)` (no pickup buffer)
+- `DELIVERED` → `eta_seconds=0`, `eta_reason="DELIVERED"`
+- `CANCELLED` → `eta_seconds=null`, `eta_reason="ORDER_CANCELLED"`
+- Offline rider → `eta_seconds=null`, `eta_reason="RIDER_OFFLINE"` (last-known coordinates stay visible with `rider_online=false` and `last_seen`).
+- Missing coordinates / Redis lookup failure → `eta_seconds=null`, `eta_reason="LOCATION_UNAVAILABLE"`.
+
+### Known Limitations (Phase 5)
+
+- Redis Pub/Sub does not replay historical events; reconnecting restores the latest authoritative snapshot, and periodic reconciliation recovers missed signals.
+- ETA is an approximate distance-based estimate (no live road graph or traffic).
+- Groq LLM customer support and the 200-order/100-rider load simulator remain deferred to later phases.

@@ -54,7 +54,7 @@ class Settings(BaseSettings):
 
     # Application metadata & runtime mode
     app_name: str = "Tomato Live API"
-    app_version: str = "0.5.0"
+    app_version: str = "0.6.0"
     app_env: Literal["development", "staging", "production", "test"] = "development"
     debug: bool = False
 
@@ -94,7 +94,15 @@ class Settings(BaseSettings):
 
     # Groq LLM configuration (optional)
     groq_api_key: str | None = None
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-20b"
+    groq_timeout_seconds: float = Field(default=10.0, gt=0)
+    groq_max_completion_tokens: int = Field(default=1024, gt=0, le=8192)
+    groq_max_retries: int = Field(default=0, ge=0, le=3)
+
+    # Support delay classification thresholds (seconds)
+    support_preparation_delay_seconds: int = Field(default=1200, gt=0)
+    support_dispatch_delay_seconds: int = Field(default=120, gt=0)
+    support_restaurant_acceptance_delay_seconds: int = Field(default=300, gt=0)
 
     @field_validator("groq_api_key", mode="before")
     @classmethod
@@ -108,6 +116,7 @@ class Settings(BaseSettings):
         "eta_road_distance_factor",
         "sse_heartbeat_seconds",
         "tracking_reconcile_interval_seconds",
+        "groq_timeout_seconds",
     )
     @classmethod
     def _ensure_finite_float(cls, value: float) -> float:

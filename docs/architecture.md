@@ -114,3 +114,46 @@ Uses Haversine great-circle distance with configurable multipliers (no external 
 - Redis Pub/Sub does not replay historical events; reconnecting restores the latest authoritative snapshot, and periodic reconciliation recovers missed signals.
 - ETA is an approximate distance-based estimate (no live road graph or traffic).
 - Groq LLM customer support and the 200-order/100-rider load simulator remain deferred to later phases.
+
+## Phase 6 — AI Customer Support (Groq Local Tool Calling)
+
+### Single-Call Intent Selection & Deterministic Answer Rendering
+
+`POST /api/support/ask` makes **at most one** asynchronous Groq chat completion call (default model `openai/gpt-oss-20b`, `max_retries=0`, `timeout=10s`, `max_completion_tokens=1024`) to genuinely choose the `get_order_context` tool and one intent from the strict allowlist:
+
+- `WHERE_IS_ORDER`
+- `WHY_LATE`
+- `BOTH`
+- `UNSUPPORTED`
+
+The final customer-facing answer is **intentionally rendered deterministically by the application** from the authoritative `get_order_context` tool result and `classify_order_delay()` output rather than allowing free-form LLM generation to invent order status, rider assignments, or ETA promises.
+
+### Security, Authorization & Data Minimization
+
+- `authorize_support_request()` authenticates JWT, role (`CUSTOMER` or `ADMIN`), order existence, and ownership inside a **short-lived database session that closes before contacting Groq**.
+- Only the system prompt, customer question, and minimal `get_order_context` tool schema are sent to Groq—never raw coordinates, emails, database records, order UUIDs, or credentials.
+- The tool schema accepts **only** `{"intent": ...}` (`additionalProperties: false`). Arbitrary order IDs, SQL, URLs, or state-change requests are impossible regardless of model output.
+- `get_order_context()` re-enforces authorization inside the tool as defense in depth and is strictly read-only.
+
+### Delay Classification & Stale Diagnostics
+
+- Reason codes: `PAYMENT_PENDING`, `AWAITING_RESTAURANT_ACCEPTANCE`, `RESTAURANT_PREPARING`, `PREPARATION_DELAY`, `AWAITING_RIDER`, `OFFER_PENDING`, `NO_AVAILABLE_RIDER`, `DISPATCH_UNAVAILABLE`, `RIDER_OFFLINE`, `LOCATION_UNAVAILABLE`, `DELIVERY_IN_PROGRESS`, `DELIVERED`, `CANCELLED`, `UNKNOWN`.
+- Thresholds: acceptance delay `300s`, preparation delay `1200s`, dispatch delay `120s`.
+- Because orders do not store a promised delivery deadline, `facts.delay_promise_verified` is always `false`, distinguishing operational wait-time indicators from confirmed missed promises.
+- Dispatch diagnostics older than `300s` are flagged `diagnostic_is_stale=true` and never presented as current unavailability.
+
+### Graceful Deterministic Fallback
+
+When `GROQ_API_KEY` is missing or Groq times out, rate-limits, errors, or returns an unexpected tool/malformed arguments, the endpoint transparently runs a local deterministic intent classifier and the exact same authoritative `get_order_context` tool, returning:
+
+- `source: "deterministic_fallback"`
+- `ai_used: false`
+
+`ai_used: true` and `source: "groq_tool_call"` are returned **only** when a real Groq response produced a schema-valid `get_order_context` tool call.
+
+### Known Limitations (Phase 6)
+
+- No promised delivery deadline column exists yet, so delays reflect operational wait-time thresholds rather than SLA breaches.
+- No `paid_at` column exists on `orders`; `PLACED` paid wait time approximates using `max(created_at, updated_at)`.
+- Live Groq API verification requires supplying `GROQ_API_KEY` in the local ignored `.env` file.
+- The 200-order / 100-rider load simulator remains deferred to the next phase.

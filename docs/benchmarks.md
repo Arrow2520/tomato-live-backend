@@ -1,0 +1,143 @@
+# Tomato Live — Phase 7 Measured Benchmark & Audit Results
+
+All measurements below were executed against an **isolated, disposable Docker Compose stack** (`docker compose -p tomato-bench -f docker-compose.benchmark.yml`) so normal development data, containers, `.env`, and Groq credentials were never touched.
+
+## Test Environment & Hardware Context
+
+- **Host OS:** Windows (`Microsoft Windows NT 10.0.26200.0`)
+- **Python (simulator host):** `3.12.10` (`.venv`)
+- **Docker Desktop:** `4.103.0` (Engine `29.10.2`, Compose `v5.8.1`, Linux containers)
+- **Allocated Docker VM resources:** `16 CPUs`, `1.915 GiB` RAM (`2,056,450,048` bytes)
+- **Isolated stack configuration (`docker-compose.benchmark.yml`):**
+  - `postgres:16-alpine` (ephemeral, bound to `127.0.0.1:5433`)
+  - `redis:7-alpine` (`--save "" --appendonly no`, internal network only)
+  - `api`: single Uvicorn process (`DEBUG=false`, `ENABLE_EVAL_ENDPOINTS=true`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `GROQ_API_KEY=""`, bound to `127.0.0.1:8001`)
+  - `worker`: standalone async dispatch worker (`DISPATCH_WORKER_CONCURRENCY=16`, `OFFER_EXPIRY_SECONDS=30`, `RIDER_OFFLINE_TIMEOUT_SECONDS=60`, `DISPATCH_RADIUS_KM=5.0`)
+- **Observed container memory usage during runs (with dev stack also running):**
+  - `tomato-bench-api-1`: `~70–89 MiB`
+  - `tomato-bench-worker-1`: `~59–64 MiB`
+  - `tomato-bench-postgres-1`: `~63–122 MiB`
+  - `tomato-bench-redis-1`: `~10–17 MiB`
+  - Combined benchmark stack footprint: `~210–290 MiB` (well within `1.915 GiB`).
+
+## Methodology & Honesty Notes
+
+- **Accelerated simulation timings:** Accept (`0.05s`), ready (`0.1s`), pickup (`1.0s`, burst `0.8s`), and delivery (`2.0s`, burst `1.5s`) delays are intentionally accelerated to exercise dispatch concurrency and capacity turnover within minutes. These delivery durations are **not** real-world road delivery times.
+- **Polling vs. authoritative DB latency:**
+  - *Client-observed polling latency* (`READY->first observed offer`) measures HTTP `READY` completion until a rider's `GET /api/riders/{id}/offers` poll (`0.5s` interval, burst `0.4s`) observes the offer, so it includes polling jitter. For a few orders, the async worker committed and a rider polled the offer before the `READY` HTTP response finished returning (excluded from the client-observed sample count `n`).
+  - *Authoritative DB-side dispatch latency* (`offers.created_at - orders.ready_at` and `orders.assigned_at - orders.ready_at`) is computed read-only from PostgreSQL timestamps via `scripts/invariant_auditor.py`.
+- **Clean per-run isolation:** Each clean benchmark run tore down and recreated `tomato-bench` (`down -v && up -d`) so lingering riders with unexpired 60s Redis presence TTLs from an earlier run could not receive new offers.
+
+## Summary Table
+
+| Run | Riders | Orders | Capacity | Arrival Window | Duration | HTTP Req/s | Delivered ≤120s | Expired Offers | Unexpected Errors | DB Audits (Periodic / Final) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Smoke (`51f01fc2eabb`) | 10 | 20 | 2 | 5s | 9.72s | 35.50 | 20/20 | 0 | 0 | 2/2 / PASS (0) |
+| Clean 200 (`c9757cbd8651`) | 100 | 200 | 2 | 60s | 69.72s | 139.83 | 200/200 | 0 | 0 | 13/13 / PASS (0) |
+| Evaluator-scale 300 (`812c36f256ee`) | 100 | 300 | 2 | 90s | 96.80s | 157.73 | 300/300 | 0 | 0 | 18/18 / PASS (0) |
+| Oversubscription burst (`43ed95436b00`) | 10 | 40 | 2 (20 slots) | 2s (accept held 8s) | 16.41s | 29.93 | 40/40 | 0 | 0 | 7/7 / PASS (0) |
+| Rate-limited 200 (`acb995dc987b`) | 100 | 200 | 2 | 60s | 68.73s | 173.71 | 200/200 | 0 | 0 | 13/13 / PASS (0) |
+
+All runs recorded **0 duplicate assignment observations**, **max observed rider capacity 2/2**, and **0 violations across all 10 read-only PostgreSQL invariant checks** (periodic and final).
+
+## Detailed Latency Percentiles (ms)
+
+### Authoritative DB-side `READY → first offer` (`offers.created_at - orders.ready_at`)
+
+| Run | n | Min | p50 | p95 | p99 | Max | Mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Clean 200 | 200 | 73.72 | 243.98 | 424.52 | 544.07 | 657.23 | 252.92 |
+| Evaluator-scale 300 | 300 | 54.91 | 246.48 | 404.30 | 561.93 | 623.41 | 255.23 |
+| Oversubscription burst (held 8s) | 40 | 147.11 | 4941.64 | 9735.79 | 9836.87 | 9879.76 | 4980.36 |
+| Rate-limited 200 | 200 | 48.18 | 214.67 | 388.69 | 437.65 | 503.56 | 221.04 |
+
+### Authoritative DB-side `READY → assigned` (`orders.assigned_at - orders.ready_at`)
+
+| Run | n | Min | p50 | p95 | p99 | Max | Mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Clean 200 | 200 | 412.40 | 1492.53 | 2630.49 | 3247.31 | 3797.20 | 1555.12 |
+| Evaluator-scale 300 | 300 | 173.12 | 1263.17 | 2146.66 | 2802.58 | 2951.83 | 1314.18 |
+| Oversubscription burst (held 8s) | 40 | 6031.13 | 8698.24 | 10100.34 | 10106.19 | 10109.33 | 8386.60 |
+| Rate-limited 200 | 200 | 133.75 | 1007.52 | 1750.35 | 2024.43 | 2469.26 | 1033.87 |
+
+### Client-Observed Polling `READY → first observed offer` (includes poll interval)
+
+| Run | Poll Interval | n | p50 | p95 | p99 | Max | Mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Smoke (10×20) | 0.5s | 20 | 492.00 | 737.15 | 785.03 | 797.00 | 471.00 |
+| Clean 200 | 0.5s | 200 | 641.00 | 1609.80 | 2172.16 | 2688.00 | 725.95 |
+| Evaluator-scale 300 | 0.5s | 297 | 594.00 | 1393.40 | 1875.00 | 2047.00 | 651.76 |
+| Oversubscription burst | 0.4s | 40 | 8539.50 | 10016.80 | 10041.15 | 10047.00 | 8158.67 |
+| Rate-limited 200 | 0.5s | 198 | 500.00 | 1163.05 | 1565.30 | 1828.00 | 540.63 |
+
+### Client-Observed `READY → assignment`
+
+| Run | n | p50 | p95 | p99 | Max | Mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Smoke (10×20) | 20 | 539.00 | 844.00 | 844.00 | 844.00 | 521.90 |
+| Clean 200 | 200 | 1555.00 | 2687.05 | 3408.97 | 3968.00 | 1618.55 |
+| Evaluator-scale 300 | 300 | 1328.00 | 2188.60 | 2798.56 | 3094.00 | 1364.96 |
+| Oversubscription burst | 40 | 8672.00 | 10047.80 | 10072.15 | 10078.00 | 8305.52 |
+| Rate-limited 200 | 200 | 1047.00 | 1781.00 | 2050.91 | 2547.00 | 1064.65 |
+
+## Notable Observations
+
+### Cross-Run Isolation Finding (Initial Unclean 200-Order Run)
+
+An initial 200-order run (`9c614f40f00c`) was executed immediately after the smoke test against the **same** `tomato-bench` Redis/PostgreSQL instance. Four smoke-test riders still held unexpired 60s `rider:{id}:online` TTLs and were no longer polling offers. The dispatch worker legitimately offered 9 orders to those riders, waited the configured 30s expiry (`OFFER_EXPIRY_SECONDS=30`), expired them cleanly, and automatically redispatched them to active riders (~50ms after expiry). DB-side first-offer latency was still fast (`p50=219ms`, `p95=384ms`, `p99=471ms`, `max=566ms`), and all 200/200 orders were delivered in `73.44s` with `13/13` clean audits and `0` violations. All subsequent clean runs reset `tomato-bench` via `down -v && up -d`.
+
+### Evaluator-Scale 300-Order SLA Breakdown (`812c36f256ee`)
+
+- Orders created within 120s: **300 / 300**
+- Orders moved to `READY` within 120s: **300 / 300**
+- Orders assigned within 120s: **300 / 300**
+- Orders delivered within 120s: **300 / 300** (accelerated timings)
+- Orders remaining queued at completion: **0**
+- HTTP requests: **15,268** (`14,968` HTTP 200, `300` HTTP 201, **0** errors, **0** HTTP 429)
+- Throughput: **157.73 req/s**, **3.10 orders delivered/s**
+
+### Oversubscription Burst Verification (`43ed95436b00`)
+
+- 10 riders × capacity 2 = **20 concurrent slots**; 40 orders burst inside `2s` while offer acceptance was held for `8s`.
+- First 20 orders received offers immediately (`min=147.11ms`). Excess orders stayed safely queued in PostgreSQL with recoverable `PENDING` dispatch jobs until deliveries completed and released capacity.
+- All 40/40 orders delivered cleanly in `16.41s` (`7/7` periodic audits passed, final audit `0` violations, `max_cap=2/2`, `8` expected order replays, `5` expected webhook replays, `0` unexpected errors).
+
+### Rate-Limited 200-Order Verification (`acb995dc987b`)
+
+- Ran with `ENABLE_RATE_LIMITING=true` plus `5%` duplicate order replays and `5%` duplicate webhook replays.
+- Result: `200/200` delivered in `68.73s` (`11,940` HTTP requests, `173.71 req/s`), `7` expected order replays (`200`), `20` expected webhook replays (`409 WEBHOOK_ALREADY_PROCESSED`), **`0` false-positive HTTP 429s**, `13/13` periodic + final audits clean.
+
+## Reproducing Benchmarks
+
+```powershell
+# Clean isolated stack
+docker compose -p tomato-bench -f docker-compose.benchmark.yml down -v --remove-orphans
+docker compose -p tomato-bench -f docker-compose.benchmark.yml up --build -d
+
+# 200-order standard workload
+.venv\Scripts\python.exe scripts\simulator.py `
+  --base-url http://127.0.0.1:8001 --riders 100 --orders 200 --restaurants 10 --customers 200 `
+  --rider-capacity 2 --arrival-window-seconds 60 --timeout-seconds 180 `
+  --ping-interval-seconds 5 --offer-poll-interval-seconds 0.5 --seed 101 `
+  --audit-database-url "postgresql://bench:bench_ephemeral_password@127.0.0.1:5433/tomato_bench" `
+  --audit-interval-seconds 5
+
+# 300-order evaluator-scale workload
+.venv\Scripts\python.exe scripts\simulator.py `
+  --base-url http://127.0.0.1:8001 --riders 100 --orders 300 --restaurants 10 --customers 200 `
+  --rider-capacity 2 --arrival-window-seconds 90 --sla-window-seconds 120 --timeout-seconds 240 `
+  --ping-interval-seconds 5 --offer-poll-interval-seconds 0.5 --seed 303 `
+  --audit-database-url "postgresql://bench:bench_ephemeral_password@127.0.0.1:5433/tomato_bench" `
+  --audit-interval-seconds 5
+
+# Tear down disposable stack
+docker compose -p tomato-bench -f docker-compose.benchmark.yml down -v --remove-orphans
+```
+
+## Current Feature Status & Remaining Limitations
+
+- **Mandatory M1–M7:** Implemented (M7 live Groq API verification deferred; tested with mocked Groq clients).
+- **Good-to-have G1–G2:** Implemented (dispatch race integration tests + reusable 200/300-order simulator & invariant auditor).
+- **Bonus implemented:** Distributed Redis-backed rate limiting (fixed-window Lua, fail-open on Redis outage).
+- **Bonus not yet implemented:** Route-compatible two-order batching, surge-aware assignment.
+- **Bottleneck notes:** Single Uvicorn worker handled `173.71 req/s` cleanly with ~80 MiB RAM on this host; increasing Docker RAM above `2 GiB` and running multiple API workers behind a reverse proxy is recommended only if scaling beyond evaluator workloads (e.g., concurrent SSE streams + high poll rates).

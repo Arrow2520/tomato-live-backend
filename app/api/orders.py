@@ -3,11 +3,13 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Response, status
+from fastapi import APIRouter, Depends, Header, Request, Response, status
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import Settings
 from app.core.auth import get_current_user, require_roles
+from app.core.rate_limit import enforce_rate_limit
 from app.database import get_db_session
 from app.models.user import User, UserRole
 from app.redis_client import get_redis
@@ -30,17 +32,29 @@ router = APIRouter(prefix="/api/orders", tags=["Orders"])
         404: {"model": ErrorResponse, "description": "Restaurant not found"},
         409: {"model": ErrorResponse, "description": "Idempotency conflict or inactive restaurant"},
         422: {"model": ErrorResponse, "description": "Validation error"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
     },
     summary="Create an order idempotently",
 )
 async def create_order_endpoint(
     payload: OrderCreateRequest,
+    request: Request,
     response: Response,
     current_user: Annotated[User, Depends(require_roles(UserRole.CUSTOMER))],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    redis_client: Annotated[Redis, Depends(get_redis)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> OrderResponse:
     """Create a new order for the authenticated customer (HTTP 201) or replay existing (200)."""
+    settings: Settings = request.app.state.settings
+    await enforce_rate_limit(
+        redis_client,
+        enabled=settings.enable_rate_limiting,
+        scope="orders",
+        identifier=f"user:{current_user.id}",
+        limit=settings.order_creation_requests_per_minute,
+        response=response,
+    )
     order, created = await create_order(
         session,
         current_user=current_user,

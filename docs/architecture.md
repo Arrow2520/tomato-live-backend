@@ -67,13 +67,13 @@ Every operation touching order/dispatch/rider/offer state acquires row locks in 
 - `GET /api/riders/{id}/offers` filters `expires_at > clock_timestamp()` directly, hiding expired offers immediately even before the worker marks them `EXPIRED`.
 - Repeated acceptance of an already-`ACCEPTED` offer by the legitimate assigned rider returns the order idempotently (`200`). Stale/expired offers can never overwrite a newer assignment.
 
-### Known Limitations
+### Historical Notes (Phase 4 snapshot)
 
 - There is no `ASSIGNED` order status; assignment is represented by `order.rider_id` and `order.assigned_at` while the order stays `READY` until `PICKED_UP`.
 - Going offline after assignment does not automatically reassign already-assigned or picked-up orders (it affects future offers only).
 - Redis unavailability during dispatch or offer acceptance fails closed (rescheduling dispatch jobs with backoff or returning `503` on acceptance).
 - PostgreSQL and Redis do not share a distributed transaction across `POST /api/eval/actors` (handled with best-effort cleanup).
-- Live SSE tracking, ETA computation, and Groq AI support are deferred to later phases.
+- Live SSE tracking, ETA computation, and Groq AI support were deferred at the end of Phase 4 and subsequently implemented in Phases 5 and 6.
 
 ## Phase 5 — Live SSE Tracking, Redis Pub/Sub & ETA Estimation
 
@@ -109,11 +109,11 @@ Uses Haversine great-circle distance with configurable multipliers (no external 
 - Offline rider → `eta_seconds=null`, `eta_reason="RIDER_OFFLINE"` (last-known coordinates stay visible with `rider_online=false` and `last_seen`).
 - Missing coordinates / Redis lookup failure → `eta_seconds=null`, `eta_reason="LOCATION_UNAVAILABLE"`.
 
-### Known Limitations (Phase 5)
+### Historical Notes (Phase 5 snapshot)
 
 - Redis Pub/Sub does not replay historical events; reconnecting restores the latest authoritative snapshot, and periodic reconciliation recovers missed signals.
 - ETA is an approximate distance-based estimate (no live road graph or traffic).
-- Groq LLM customer support and the 200-order/100-rider load simulator remain deferred to later phases.
+- Groq LLM customer support and the 200-order/100-rider load simulator were deferred at the end of Phase 5 and subsequently implemented in Phases 6 and 7.
 
 ## Phase 6 — AI Customer Support (Groq Local Tool Calling)
 
@@ -151,9 +151,39 @@ When `GROQ_API_KEY` is missing or Groq times out, rate-limits, errors, or return
 
 `ai_used: true` and `source: "groq_tool_call"` are returned **only** when a real Groq response produced a schema-valid `get_order_context` tool call.
 
-### Known Limitations (Phase 6)
+### Historical Notes (Phase 6 snapshot)
 
 - No promised delivery deadline column exists yet, so delays reflect operational wait-time thresholds rather than SLA breaches.
 - No `paid_at` column exists on `orders`; `PLACED` paid wait time approximates using `max(created_at, updated_at)`.
-- Live Groq API verification requires supplying `GROQ_API_KEY` in the local ignored `.env` file.
-- The 200-order / 100-rider load simulator remains deferred to the next phase.
+- Live Groq API verification remains deferred until explicitly authorized with a live `GROQ_API_KEY` in the gitignored `.env` file.
+- The 200-order / 100-rider load simulator was deferred at the end of Phase 6 and subsequently implemented in Phase 7.
+
+## Phase 7 — Simulator, Invariant Auditing & Distributed Rate Limiting
+
+### Reusable Asynchronous Simulator (`scripts/simulator.py`)
+
+- Self-contained (`asyncio` + `httpx`, stdlib only) so it can exercise either a local isolated Compose stack or a deployed backend without importing `app.*` or touching PostgreSQL/Redis directly.
+- Exposes reusable `SimulationConfig`, `SimulationEngine`, `SimulationEvent`, `SimulationResult`, and `run_simulation()` primitives with optional `progress_callback`, `audit_hook`, and `cancel_event` so a future backend simulation controller (Phase 9) can invoke the exact same engine.
+- Uses one shared `httpx.AsyncClient` with bounded concurrency, reproducible seeded arrival offsets, exact raw-byte HMAC-SHA256 webhook signing, safe read-before-retry reconciliation on uncertain non-idempotent transitions, optional duplicate order/webhook replay injection, and clean task cancellation.
+- Reports both client-observed polling latencies (`READY->first observed offer` includes `offer_poll_interval_seconds`) and, when `--audit-database-url` is provided, authoritative DB-side `offers.created_at - orders.ready_at` and `orders.assigned_at - orders.ready_at` percentiles.
+
+### Read-Only Invariant Auditor (`scripts/invariant_auditor.py`)
+
+- Executes 10 invariant checks inside a single `REPEATABLE READ READ ONLY` PostgreSQL snapshot transaction so concurrent workers and offer acceptances cannot trigger cross-query snapshot skew.
+- Checks: multiple pending/accepted offers per order, active assigned orders without accepted offers, offers accepted at/after expiry, rider capacity usage (`active_orders + unexpired_pending_offers` vs `capacity` at `statement_timestamp()`), READY unassigned orders without recoverable dispatch jobs, duplicate `(customer_id, idempotency_key)`, duplicate `provider_event_id`, accepted/progressed orders without succeeded payment, and illegal `order_status_history` chains.
+- Supports scoped periodic auditing during load runs and final auditing on completion without ever mutating database records.
+
+### Redis-Backed Distributed Rate Limiting (`app/core/rate_limit.py`)
+
+- Uses an atomic Redis Lua fixed-window script (`INCR` + `PEXPIRE` on creation + `PTTL` self-healing) safe across multiple API replicas.
+- Keys live in the isolated `ratelimit:{scope}:{identifier}` namespace, completely separate from `riders:geo`, `rider:{id}:*`, and `order:{id}:tracking`.
+- Limits:
+  - `POST /api/auth/register`, `POST /api/auth/login`: `AUTH_REQUESTS_PER_MINUTE` (default `60`) per `request.client.host` (never blindly trusting spoofable `X-Forwarded-For` headers).
+  - `POST /api/orders`: `ORDER_CREATION_REQUESTS_PER_MINUTE` (default `120`) per verified `current_user.id`.
+  - `POST /api/riders/{id}/location`: `RIDER_LOCATION_REQUESTS_PER_MINUTE` (default `120`) per verified `current_user.id`.
+  - `POST /api/support/ask`: `SUPPORT_REQUESTS_PER_MINUTE` (default `30`) per verified `user_id` (checked after `authorize_support_request()` and before contacting Groq).
+- Exempt routes: `/health`, `/health/ready`, `/docs`, `/redoc`, `/openapi.json`, `POST /api/payments/webhook`, `POST /api/eval/actors`, and `GET /api/riders/{id}/offers`.
+- Avoids shared IP throttling across authenticated customers and riders so automated evaluations simulating hundreds of actors from one IP never trip false-positive `429` errors.
+- Returns HTTP `429` using the standard `{"error": {"code": "RATE_LIMITED", "message": "..."}}` envelope with `Retry-After` and `X-RateLimit-*` headers.
+- **Redis failure behavior:** fails open with a warning log on Redis transport errors so a transient Redis outage does not block API traffic. Authoritative PostgreSQL locking, idempotency, and payment verification remain enforced, and dispatch/offer acceptance continue to fail closed on Redis outages.
+- **Known limitation:** Fixed-window counters can permit brief boundary bursts across adjacent minute boundaries; sliding-window or token-bucket algorithms can be substituted later if stricter smoothing is required. Reverse-proxy deployments must configure trusted proxy headers at the ASGI layer (e.g., Uvicorn `--proxy-headers` with explicit `--forwarded-allow-ips`).

@@ -2,13 +2,14 @@
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.core.auth import bearer_scheme
+from app.core.rate_limit import enforce_rate_limit
 from app.redis_client import get_redis
 from app.schemas.common import ErrorResponse
 from app.schemas.support import SupportAskRequest, SupportAskResponse
@@ -25,12 +26,14 @@ router = APIRouter(prefix="/api/support", tags=["Support"])
         403: {"model": ErrorResponse, "description": "Forbidden role or order ownership mismatch"},
         404: {"model": ErrorResponse, "description": "Order not found"},
         422: {"model": ErrorResponse, "description": "Validation error"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
     },
     summary="Ask AI customer support about an order",
 )
 async def ask_support_endpoint(
     payload: SupportAskRequest,
     request: Request,
+    response: Response,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     redis_client: Annotated[Redis, Depends(get_redis)],
 ) -> SupportAskResponse:
@@ -53,6 +56,15 @@ async def ask_support_endpoint(
         raw_token=raw_token,
         order_id=payload.order_id,
         settings=settings,
+    )
+
+    await enforce_rate_limit(
+        redis_client,
+        enabled=settings.enable_rate_limiting,
+        scope="support",
+        identifier=f"user:{user_id}",
+        limit=settings.support_requests_per_minute,
+        response=response,
     )
 
     return await ask_support(

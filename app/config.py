@@ -104,6 +104,13 @@ class Settings(BaseSettings):
     support_dispatch_delay_seconds: int = Field(default=120, gt=0)
     support_restaurant_acceptance_delay_seconds: int = Field(default=300, gt=0)
 
+    # Distributed Redis rate limiting (per minute)
+    enable_rate_limiting: bool = True
+    auth_requests_per_minute: int = Field(default=60, gt=0)
+    order_creation_requests_per_minute: int = Field(default=120, gt=0)
+    rider_location_requests_per_minute: int = Field(default=120, gt=0)
+    support_requests_per_minute: int = Field(default=30, gt=0)
+
     @field_validator("groq_api_key", mode="before")
     @classmethod
     def _empty_string_to_none(cls, value: str | None) -> str | None:

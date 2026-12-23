@@ -1,0 +1,118 @@
+# Isolated disposable benchmark stack for Tomato Live Phase 7 load tests.
+# Launch with an isolated project name so dev containers/data are never touched:
+#   docker compose -p tomato-bench -f docker-compose.benchmark.yml up --build -d
+# Tear down and delete ONLY benchmark volumes/networks:
+#   docker compose -p tomato-bench -f docker-compose.benchmark.yml down -v
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: "no"
+    environment:
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench_ephemeral_password
+      POSTGRES_DB: tomato_bench
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bench -d tomato_bench"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 3s
+
+  redis:
+    image: redis:7-alpine
+    restart: "no"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 3s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    healthcheck:
+      disable: true
+    environment:
+      APP_ENV: development
+      DEBUG: "false"
+      DATABASE_URL: postgresql+asyncpg://bench:bench_ephemeral_password@postgres:5432/tomato_bench
+      REDIS_URL: redis://redis:6379/0
+      GROQ_API_KEY: ""
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    environment:
+      APP_ENV: development
+      DEBUG: "false"
+      DATABASE_URL: postgresql+asyncpg://bench:bench_ephemeral_password@postgres:5432/tomato_bench
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: bench-ephemeral-jwt-secret-key-at-least-32-chars
+      ENABLE_EVAL_ENDPOINTS: "true"
+      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+      OFFER_EXPIRY_SECONDS: "30"
+      RIDER_OFFLINE_TIMEOUT_SECONDS: "60"
+      DISPATCH_RADIUS_KM: "5.0"
+      GROQ_API_KEY: ""
+      ENABLE_RATE_LIMITING: ${ENABLE_RATE_LIMITING:-false}
+    ports:
+      - "127.0.0.1:8001:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3).read()",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.workers.dispatch_worker"]
+    restart: "no"
+    stop_grace_period: 15s
+    healthcheck:
+      disable: true
+    environment:
+      APP_ENV: development
+      DEBUG: "false"
+      DATABASE_URL: postgresql+asyncpg://bench:bench_ephemeral_password@postgres:5432/tomato_bench
+      REDIS_URL: redis://redis:6379/0
+      OFFER_EXPIRY_SECONDS: "30"
+      RIDER_OFFLINE_TIMEOUT_SECONDS: "60"
+      DISPATCH_RADIUS_KM: "5.0"
+      DISPATCH_WORKER_CONCURRENCY: "16"
+      GROQ_API_KEY: ""
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

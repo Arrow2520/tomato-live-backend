@@ -4,7 +4,7 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.config import Settings
 from app.core.auth import require_roles
 from app.core.exceptions import AppError
+from app.core.rate_limit import enforce_rate_limit
 from app.database import get_db_session
 from app.models.user import User, UserRole
 from app.redis_client import get_redis
@@ -49,6 +50,7 @@ def _ensure_self_rider(current_user: User, rider_id: UUID) -> None:
         401: {"model": ErrorResponse, "description": "Authentication required"},
         403: {"model": ErrorResponse, "description": "Rider identity mismatch or wrong role"},
         422: {"model": ErrorResponse, "description": "Invalid coordinates"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded"},
         503: {"model": ErrorResponse, "description": "Redis unavailable"},
     },
     summary="Update rider live location and online presence",
@@ -57,12 +59,21 @@ async def update_location_endpoint(
     rider_id: UUID,
     payload: RiderLocationUpdateRequest,
     request: Request,
+    response: Response,
     current_user: Annotated[User, Depends(require_roles(UserRole.RIDER))],
     redis_client: Annotated[Redis, Depends(get_redis)],
 ) -> RiderLocationUpdateResponse:
     """Ingest a rider location ping into Redis GEO and refresh presence TTL."""
     _ensure_self_rider(current_user, rider_id)
     settings: Settings = request.app.state.settings
+    await enforce_rate_limit(
+        redis_client,
+        enabled=settings.enable_rate_limiting,
+        scope="location",
+        identifier=f"user:{current_user.id}",
+        limit=settings.rider_location_requests_per_minute,
+        response=response,
+    )
 
     try:
         last_seen = await update_rider_location(

@@ -4,8 +4,9 @@ Production-oriented food delivery dispatch and live tracking backend for the Acc
 
 - Mandatory hackathon requirements: [docs/requirements.md](docs/requirements.md)
 - Architecture decisions: [docs/architecture.md](docs/architecture.md)
+- Measured benchmark results: [docs/benchmarks.md](docs/benchmarks.md)
 
-## Current Status — Phase 6 (AI Customer Support via Groq Local Tool Calling)
+## Current Status — Phase 7 (Simulator, Stress Testing, Invariant Auditor & Rate Limiting)
 
 Implemented:
 
@@ -20,10 +21,17 @@ Implemented:
   - Backend-enforced ownership checked before contacting Groq (releasing DB connection before external I/O) and re-verified inside `get_order_context`.
   - Deterministic delay classifier (`app/services/delay_classifier.py`) and fact-grounded answer renderer returning `facts`, `delay_reason`, `delay_detected`, `source`, `ai_used`, and `as_of`.
   - Transparent fallback (`source: "deterministic_fallback"`, `ai_used: false`) when `GROQ_API_KEY` is missing or Groq errors/times out/rate-limits/returns invalid tool calls.
+- **Phase 7 simulator, auditing & rate limiting:**
+  - Reusable async HTTP load simulator (`scripts/simulator.py`) with CLI wrapper, structured `SimulationResult`, progress callbacks, cancellation, optional idempotency/webhook replay injection, and periodic audit hooks.
+  - Read-only single-snapshot PostgreSQL invariant auditor (`scripts/invariant_auditor.py`) checking 10 assignment, capacity, offer expiry, payment, idempotency, and lifecycle transition invariants.
+  - Isolated disposable benchmark Compose stack (`docker-compose.benchmark.yml`).
+  - Atomic Redis-backed distributed rate limiting (`app/core/rate_limit.py`) using Lua fixed-window counters in an isolated `ratelimit:*` key namespace.
 
-Not yet implemented:
+Not yet implemented / deferred:
 
-- Load simulator for 200 orders and 100 moving riders.
+- Live Groq provider verification (awaiting separate authorization; automated tests use mocked Groq clients).
+- Bonus route-compatible two-order batching and surge-aware dispatch.
+- Frontend demo UI (`frontend/`) and cloud deployment.
 
 ## Running with Docker Compose
 
@@ -45,6 +53,33 @@ docker compose ps
 | `SUPPORT_PREPARATION_DELAY_SECONDS` | `1200` | `ACCEPTED` wait threshold before `PREPARATION_DELAY` |
 | `SUPPORT_DISPATCH_DELAY_SECONDS` | `120` | `READY` wait threshold for dispatch delay indicator |
 | `SUPPORT_RESTAURANT_ACCEPTANCE_DELAY_SECONDS` | `300` | Paid `PLACED` wait threshold for acceptance delay |
+| `ENABLE_RATE_LIMITING` | `true` | Enable atomic Redis-backed distributed rate limiting |
+| `AUTH_REQUESTS_PER_MINUTE` | `60` | Auth (`register`/`login`) limit per peer IP |
+| `ORDER_CREATION_REQUESTS_PER_MINUTE` | `120` | `POST /api/orders` limit per authenticated customer |
+| `RIDER_LOCATION_REQUESTS_PER_MINUTE` | `120` | `POST /api/riders/{id}/location` limit per authenticated rider |
+| `SUPPORT_REQUESTS_PER_MINUTE` | `30` | `POST /api/support/ask` limit per authenticated user |
+
+## Simulator & Isolated Benchmarking
+
+Start the isolated benchmark stack (never touches dev containers, volumes, or `.env`):
+
+```powershell
+docker compose -p tomato-bench -f docker-compose.benchmark.yml up --build -d
+
+# 100 riders / 300 orders evaluator-scale workload with periodic read-only DB audits
+.venv\Scripts\python.exe scripts\simulator.py `
+  --base-url http://127.0.0.1:8001 `
+  --riders 100 --orders 300 --restaurants 10 --customers 200 --rider-capacity 2 `
+  --arrival-window-seconds 90 --sla-window-seconds 120 --timeout-seconds 240 `
+  --ping-interval-seconds 5 --offer-poll-interval-seconds 0.5 --seed 303 `
+  --audit-database-url "postgresql://bench:bench_ephemeral_password@127.0.0.1:5433/tomato_bench" `
+  --audit-interval-seconds 5
+
+# Tear down ONLY benchmark containers, network, and volumes
+docker compose -p tomato-bench -f docker-compose.benchmark.yml down -v
+```
+
+See [docs/benchmarks.md](docs/benchmarks.md) for measured 200-order, 300-order, oversubscription burst, and rate-limited benchmark results.
 
 ## AI Customer Support API (`POST /api/support/ask`)
 

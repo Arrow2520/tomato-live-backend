@@ -19,11 +19,14 @@ from app.core.exceptions import AppError
 from app.core.security import BEARER_WWW_AUTHENTICATE, decode_access_token
 from app.models.order import Order, OrderStatus
 from app.models.user import User, UserRole
-from app.repositories.dispatch_repository import ACTIVE_ASSIGNED_ORDER_STATUSES
+from app.repositories.dispatch_repository import (
+    ACTIVE_ASSIGNED_ORDER_STATUSES,
+    get_order_active_batch_info,
+)
 from app.repositories.order_repository import get_order_by_id
 from app.repositories.user_repository import get_user_by_id
 from app.schemas.tracking import TrackingSnapshot
-from app.services.eta_service import estimate_order_eta
+from app.services.eta_service import estimate_batched_second_stop_eta, estimate_order_eta
 from app.services.location_service import rider_location_key, rider_online_key
 
 logger = logging.getLogger(__name__)
@@ -151,6 +154,10 @@ async def build_tracking_snapshot(
         order = await get_order_by_id(session, order_id)
         if order is None:
             return None
+        is_batched, batch_sequence, preceding_stop = await get_order_active_batch_info(
+            session,
+            order,
+        )
 
     now = datetime.now(tz=UTC)
     lat: float | None = None
@@ -176,20 +183,38 @@ async def build_tracking_snapshot(
             lng = None
             last_seen = None
 
-    eta_seconds, eta_reason = estimate_order_eta(
-        status=order.status,
-        rider_id=order.rider_id,
-        rider_online=rider_online,
-        rider_lat=lat,
-        rider_lng=lng,
-        pickup_lat=order.pickup_lat,
-        pickup_lng=order.pickup_lng,
-        delivery_lat=order.delivery_lat,
-        delivery_lng=order.delivery_lng,
-        average_speed_kmh=settings.eta_average_speed_kmh,
-        road_distance_factor=settings.eta_road_distance_factor,
-        pickup_buffer_seconds=settings.eta_pickup_buffer_seconds,
-    )
+    if preceding_stop is not None:
+        eta_seconds, eta_reason = estimate_batched_second_stop_eta(
+            status=order.status,
+            rider_online=rider_online,
+            rider_lat=lat,
+            rider_lng=lng,
+            pickup_lat=order.pickup_lat,
+            pickup_lng=order.pickup_lng,
+            first_stop_lat=preceding_stop.preceding_delivery_lat,
+            first_stop_lng=preceding_stop.preceding_delivery_lng,
+            first_stop_status=preceding_stop.preceding_order_status,
+            delivery_lat=order.delivery_lat,
+            delivery_lng=order.delivery_lng,
+            average_speed_kmh=settings.eta_average_speed_kmh,
+            road_distance_factor=settings.eta_road_distance_factor,
+            pickup_buffer_seconds=settings.eta_pickup_buffer_seconds,
+        )
+    else:
+        eta_seconds, eta_reason = estimate_order_eta(
+            status=order.status,
+            rider_id=order.rider_id,
+            rider_online=rider_online,
+            rider_lat=lat,
+            rider_lng=lng,
+            pickup_lat=order.pickup_lat,
+            pickup_lng=order.pickup_lng,
+            delivery_lat=order.delivery_lat,
+            delivery_lng=order.delivery_lng,
+            average_speed_kmh=settings.eta_average_speed_kmh,
+            road_distance_factor=settings.eta_road_distance_factor,
+            pickup_buffer_seconds=settings.eta_pickup_buffer_seconds,
+        )
 
     return TrackingSnapshot(
         order_id=order.id,
@@ -204,6 +229,8 @@ async def build_tracking_snapshot(
         eta_reason=eta_reason,
         updated_at=order.updated_at,
         timestamp=now,
+        is_batched=is_batched,
+        batch_sequence=batch_sequence,
     )
 
 

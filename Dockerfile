@@ -31,6 +31,7 @@ WORKDIR /app
 
 COPY --from=builder /opt/venv /opt/venv
 COPY --chown=appuser:appgroup app ./app
+COPY --chown=appuser:appgroup scripts ./scripts
 COPY --chown=appuser:appgroup alembic ./alembic
 COPY --chown=appuser:appgroup alembic.ini ./alembic.ini
 

@@ -13,6 +13,7 @@ acquiring locks.
 """
 
 import logging
+from dataclasses import replace
 from datetime import timedelta
 from uuid import UUID
 
@@ -27,6 +28,7 @@ from app.repositories.dispatch_repository import (
     ClaimedDispatchJob,
     cancel_dispatch_job,
     claim_due_dispatch_jobs,
+    claim_due_dispatch_jobs_by_ids,
     complete_dispatch_job,
     get_active_order_offers,
     get_authoritative_rider_load,
@@ -34,10 +36,14 @@ from app.repositories.dispatch_repository import (
     get_db_clock_now,
     get_dispatch_job_by_order_id,
     get_last_expired_at_for_order_rider,
+    get_rider_existing_batch_orders,
+    list_due_dispatch_job_candidates,
     lock_rider_profile_with_active_flag,
 )
 from app.repositories.order_repository import get_order_by_id
-from app.services.location_service import find_nearby_online_riders
+from app.services.batching_service import BatchOrderPoint, evaluate_two_order_batch
+from app.services.location_service import find_nearby_online_riders, rider_location_key
+from app.services.surge_service import safe_score_due_dispatch_candidates
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +62,95 @@ async def claim_jobs(
     *,
     batch_size: int,
     lease_seconds: int,
+    redis_client: Redis | None = None,
+    settings: Settings | None = None,
 ) -> list[ClaimedDispatchJob]:
-    """Claim due or abandoned dispatch jobs in a short standalone transaction."""
+    """Claim due or abandoned dispatch jobs in a short standalone transaction.
+
+    When `ENABLE_SURGE_AWARE_DISPATCH=true` and `redis_client`/`settings` are
+    supplied, orders are prioritized by bounded `wait_seconds + surge_boost`
+    (with safe automatic fallback to FIFO claiming on any error).
+    """
+    use_surge = (
+        settings is not None and settings.enable_surge_aware_dispatch and redis_client is not None
+    )
+
+    if not use_surge:
+        async with sessionmaker() as session:
+            try:
+                claims = await claim_due_dispatch_jobs(
+                    session,
+                    batch_size=batch_size,
+                    lease_seconds=lease_seconds,
+                )
+                await session.commit()
+                return claims
+            except SQLAlchemyError:
+                await session.rollback()
+                raise
+
+    assert settings is not None and redis_client is not None
+    # Short read-only lookahead + surge scoring (falls back to FIFO on error).
+    decisions_by_job = {}
+    ordered_ids: list[UUID] = []
+    async with sessionmaker() as session:
+        db_now = await get_db_clock_now(session)
+        candidates = await list_due_dispatch_job_candidates(
+            session,
+            lookahead=max(batch_size, settings.surge_max_batch_lookahead),
+        )
+        if not candidates:
+            return []
+        decisions = await safe_score_due_dispatch_candidates(
+            session,
+            redis_client,
+            candidates=candidates,
+            db_now=db_now,
+            settings=settings,
+        )
+        if decisions is not None:
+            ordered_ids = [d.job_id for d in decisions]
+            decisions_by_job = {d.job_id: d for d in decisions}
+
     async with sessionmaker() as session:
         try:
+            if ordered_ids:
+                claims = await claim_due_dispatch_jobs_by_ids(
+                    session,
+                    ordered_job_ids=ordered_ids,
+                    batch_size=batch_size,
+                    lease_seconds=lease_seconds,
+                )
+                enriched: list[ClaimedDispatchJob] = []
+                for claim in claims:
+                    dec = decisions_by_job.get(claim.job_id)
+                    if dec is not None:
+                        if dec.priority_boost > 0 or dec.zero_supply:
+                            logger.info(
+                                "Surge-aware dispatch priority applied",
+                                extra={
+                                    "order_id": str(claim.order_id),
+                                    "cell": f"{dec.cell[0]}:{dec.cell[1]}",
+                                    "local_demand": dec.local_demand,
+                                    "available_supply": dec.available_supply,
+                                    "demand_supply_ratio": dec.demand_supply_ratio,
+                                    "wait_seconds": dec.wait_seconds,
+                                    "priority_boost": dec.priority_boost,
+                                    "zero_supply": dec.zero_supply,
+                                },
+                            )
+                        enriched.append(
+                            replace(
+                                claim,
+                                surge_ratio=dec.demand_supply_ratio,
+                                surge_priority_boost=dec.priority_boost,
+                            )
+                        )
+                    else:
+                        enriched.append(claim)
+                await session.commit()
+                return enriched
+
             claims = await claim_due_dispatch_jobs(
                 session,
                 batch_size=batch_size,
@@ -253,6 +344,19 @@ async def _select_ordered_candidates(
     return [(rider_id, distance_km) for _, distance_km, _, rider_id in eligible], None
 
 
+async def _read_rider_coords_best_effort(
+    redis_client: Redis,
+    rider_id: UUID,
+) -> tuple[float | None, float | None]:
+    try:
+        loc_hash = await redis_client.hgetall(rider_location_key(rider_id))
+        if loc_hash and "lat" in loc_hash and "lng" in loc_hash:
+            return float(loc_hash["lat"]), float(loc_hash["lng"])
+    except (RedisError, OSError, ValueError, TypeError):
+        pass
+    return None, None
+
+
 async def _try_create_offer_for_candidate(
     sessionmaker: async_sessionmaker[AsyncSession],
     claim: ClaimedDispatchJob,
@@ -260,12 +364,18 @@ async def _try_create_offer_for_candidate(
     rider_id: UUID,
     distance_km: float,
     settings: Settings,
+    redis_client: Redis | None = None,
 ) -> str:
     """Attempt offer creation for a single candidate inside its own locked transaction.
 
     Returns one of: `offer_created`, `candidate_unavailable`, `lease_lost`,
     `waiting_offer_expiry`, `completed`, `cancelled`.
     """
+    rider_lat: float | None = None
+    rider_lng: float | None = None
+    if settings.enable_route_batching and redis_client is not None:
+        rider_lat, rider_lng = await _read_rider_coords_best_effort(redis_client, rider_id)
+
     async with sessionmaker() as session:
         try:
             order = await get_order_by_id(session, claim.order_id, for_update=True)
@@ -341,9 +451,90 @@ async def _try_create_offer_for_candidate(
                 rider_id,
                 now=db_now,
             )
-            if active_orders + unexpired_pending_offers >= rider_profile.capacity:
+            current_load = active_orders + unexpired_pending_offers
+            if current_load >= rider_profile.capacity:
                 await session.rollback()
                 return "candidate_unavailable"
+
+            # Optional conservative route-compatible two-order batching check.
+            is_batched = False
+            batched_with_order_id: UUID | None = None
+            batch_sequence: int | None = None
+            batch_existing_sequence: int | None = None
+            estimated_route_km: float | None = None
+            estimated_detour_km: float | None = None
+            route_savings_km: float | None = None
+
+            if settings.enable_route_batching and current_load > 0:
+                existing_orders = await get_rider_existing_batch_orders(
+                    session,
+                    rider_id,
+                    exclude_order_id=order.id,
+                    now=db_now,
+                )
+                if len(existing_orders) >= settings.batch_max_orders_per_batch:
+                    logger.info(
+                        "Route batch candidate rejected",
+                        extra={
+                            "order_id": str(order.id),
+                            "rider_id": str(rider_id),
+                            "reason": "max_batch_size_exceeded",
+                        },
+                    )
+                    await session.rollback()
+                    return "candidate_unavailable"
+                if len(existing_orders) == 1:
+                    existing = existing_orders[0]
+                    evaluation = evaluate_two_order_batch(
+                        existing=BatchOrderPoint(
+                            order_id=existing.id,
+                            restaurant_id=existing.restaurant_id,
+                            status=existing.status,
+                            pickup_lat=existing.pickup_lat,
+                            pickup_lng=existing.pickup_lng,
+                            delivery_lat=existing.delivery_lat,
+                            delivery_lng=existing.delivery_lng,
+                            batch_id=existing.batch_id,
+                        ),
+                        candidate=BatchOrderPoint(
+                            order_id=order.id,
+                            restaurant_id=order.restaurant_id,
+                            status=order.status,
+                            pickup_lat=order.pickup_lat,
+                            pickup_lng=order.pickup_lng,
+                            delivery_lat=order.delivery_lat,
+                            delivery_lng=order.delivery_lng,
+                            batch_id=order.batch_id,
+                        ),
+                        rider_capacity=rider_profile.capacity,
+                        rider_lat=rider_lat,
+                        rider_lng=rider_lng,
+                        existing_load_count=current_load,
+                        settings=settings,
+                    )
+                    if not evaluation.compatible:
+                        logger.info(
+                            "Route batch candidate rejected",
+                            extra={
+                                "order_id": str(order.id),
+                                "existing_order_id": str(existing.id),
+                                "rider_id": str(rider_id),
+                                "reason": evaluation.rejection_reason,
+                                "estimated_route_km": evaluation.combined_route_km,
+                                "estimated_detour_km": evaluation.extra_distance_km,
+                                "detour_ratio": evaluation.detour_ratio,
+                            },
+                        )
+                        await session.rollback()
+                        return "candidate_unavailable"
+
+                    is_batched = True
+                    batched_with_order_id = existing.id
+                    batch_sequence = evaluation.candidate_sequence
+                    batch_existing_sequence = evaluation.existing_sequence
+                    estimated_route_km = evaluation.combined_route_km
+                    estimated_detour_km = evaluation.extra_distance_km
+                    route_savings_km = evaluation.route_savings_km
 
             expires_at = db_now + timedelta(seconds=settings.offer_expiry_seconds)
             offer = Offer(
@@ -353,6 +544,14 @@ async def _try_create_offer_for_candidate(
                 distance_km=distance_km,
                 created_at=db_now,
                 expires_at=expires_at,
+                is_batched=is_batched,
+                batched_with_order_id=batched_with_order_id,
+                batch_sequence=batch_sequence,
+                batch_existing_sequence=batch_existing_sequence,
+                estimated_route_km=estimated_route_km,
+                estimated_detour_km=estimated_detour_km,
+                surge_ratio=claim.surge_ratio,
+                surge_priority_boost=claim.surge_priority_boost,
             )
             session.add(offer)
 
@@ -363,15 +562,32 @@ async def _try_create_offer_for_candidate(
             job.last_error = None
 
             await session.commit()
-            logger.info(
-                "Created dispatch offer",
-                extra={
-                    "order_id": str(order.id),
-                    "offer_id": str(offer.id),
-                    "rider_id": str(rider_id),
-                    "distance_km": round(distance_km, 3),
-                },
-            )
+            if is_batched:
+                logger.info(
+                    "Created batched dispatch offer",
+                    extra={
+                        "order_id": str(order.id),
+                        "offer_id": str(offer.id),
+                        "rider_id": str(rider_id),
+                        "batched_with_order_id": str(batched_with_order_id),
+                        "batch_sequence": batch_sequence,
+                        "batch_existing_sequence": batch_existing_sequence,
+                        "estimated_route_km": estimated_route_km,
+                        "estimated_detour_km": estimated_detour_km,
+                        "route_savings_km": route_savings_km,
+                        "distance_km": round(distance_km, 3),
+                    },
+                )
+            else:
+                logger.info(
+                    "Created dispatch offer",
+                    extra={
+                        "order_id": str(order.id),
+                        "offer_id": str(offer.id),
+                        "rider_id": str(rider_id),
+                        "distance_km": round(distance_km, 3),
+                    },
+                )
             return "offer_created"
         except IntegrityError:
             await session.rollback()
@@ -420,6 +636,7 @@ async def process_claimed_job(
                 rider_id=rider_id,
                 distance_km=distance_km,
                 settings=settings,
+                redis_client=redis_client,
             )
             if attempt_result == "candidate_unavailable":
                 continue

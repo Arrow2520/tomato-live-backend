@@ -1,14 +1,17 @@
 """Rider offer listing and concurrency-safe offer acceptance service."""
 
 import logging
-from uuid import UUID
+from datetime import datetime
+from uuid import UUID, uuid4
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import Settings
 from app.core.exceptions import AppError
-from app.models.order import OfferStatus, Order, OrderStatus
+from app.models.order import DispatchJob, DispatchJobStatus, Offer, OfferStatus, Order, OrderStatus
 from app.models.user import User
 from app.repositories.dispatch_repository import (
     complete_dispatch_job,
@@ -17,15 +20,37 @@ from app.repositories.dispatch_repository import (
     get_dispatch_job_by_order_id,
     get_offer_by_id,
     get_offer_routing_info,
+    get_rider_existing_batch_orders,
     list_valid_pending_offers_for_rider,
     lock_rider_profile_with_active_flag,
 )
 from app.repositories.order_repository import get_order_by_id
 from app.schemas.riders import RiderOfferItem, RiderOffersResponse
-from app.services.location_service import is_rider_online
+from app.services.batching_service import BatchOrderPoint, evaluate_two_order_batch
+from app.services.location_service import is_rider_online, rider_location_key
 from app.services.tracking_pubsub import publish_order_event
 
 logger = logging.getLogger(__name__)
+
+
+async def _expire_incompatible_offer(
+    session: AsyncSession,
+    *,
+    offer: Offer,
+    job: DispatchJob | None,
+    db_now: datetime,
+    reason: str,
+) -> None:
+    """Expire an offer that lost batch compatibility and wake its dispatch job."""
+    offer.status = OfferStatus.EXPIRED
+    offer.expired_at = db_now
+    if job is not None and job.status in (DispatchJobStatus.PENDING, DispatchJobStatus.PROCESSING):
+        job.status = DispatchJobStatus.PENDING
+        job.run_at = db_now
+        job.lease_token = None
+        job.lease_expires_at = None
+        job.last_error = f"batch_incompatible:{reason}"
+    await session.commit()
 
 
 async def get_rider_offers(
@@ -46,6 +71,7 @@ async def accept_rider_offer(
     *,
     rider_user: User,
     offer_id: UUID,
+    settings: Settings | None = None,
 ) -> Order:
     """Atomically accept a pending offer and assign the order under strict row locks.
 
@@ -212,6 +238,145 @@ async def accept_rider_offer(
             message="Rider has reached maximum concurrent delivery capacity.",
         )
 
+    # Revalidate route-compatible batching under the rider lock (never locks partner orders).
+    check_batch = offer.is_batched or (settings is not None and settings.enable_route_batching)
+    if check_batch:
+        resolved_settings = settings or Settings(_env_file=None)  # type: ignore[call-arg]
+        existing_orders = await get_rider_existing_batch_orders(
+            session,
+            rider_user.id,
+            exclude_order_id=order.id,
+            now=db_now,
+        )
+        if len(existing_orders) == 0:
+            # Partner was cancelled/delivered before acceptance; rider is free to take solo.
+            offer.is_batched = False
+            offer.batched_with_order_id = None
+            offer.batch_sequence = None
+            offer.batch_existing_sequence = None
+            order.batch_id = None
+            order.batch_sequence = None
+        elif len(existing_orders) >= resolved_settings.batch_max_orders_per_batch:
+            await _expire_incompatible_offer(
+                session,
+                offer=offer,
+                job=job,
+                db_now=db_now,
+                reason="max_batch_size_exceeded",
+            )
+            raise AppError(
+                status_code=409,
+                code="BATCH_INCOMPATIBLE",
+                message="Batch limit exceeded for this rider.",
+            )
+        else:
+            existing = existing_orders[0]
+            if offer.is_batched and (
+                offer.batched_with_order_id is not None
+                and existing.id != offer.batched_with_order_id
+            ):
+                await _expire_incompatible_offer(
+                    session,
+                    offer=offer,
+                    job=job,
+                    db_now=db_now,
+                    reason="partner_changed",
+                )
+                raise AppError(
+                    status_code=409,
+                    code="BATCH_INCOMPATIBLE",
+                    message="Rider batch partner changed before acceptance.",
+                )
+            rider_lat: float | None = None
+            rider_lng: float | None = None
+            try:
+                loc_hash = await redis_client.hgetall(rider_location_key(rider_user.id))
+                if loc_hash and "lat" in loc_hash and "lng" in loc_hash:
+                    rider_lat = float(loc_hash["lat"])
+                    rider_lng = float(loc_hash["lng"])
+            except (RedisError, OSError, ValueError, TypeError):
+                pass
+
+            # If the existing order already has a batch_id, allow acceptance ONLY
+            # when completing the exact already-paired two-order batch (never a 3rd order).
+            allow_existing_partner = False
+            if existing.batch_id is not None:
+                paired_check = (
+                    await session.execute(
+                        select(Offer.id).where(
+                            Offer.order_id == existing.id,
+                            Offer.status == OfferStatus.ACCEPTED,
+                            Offer.is_batched.is_(True),
+                            Offer.batched_with_order_id == order.id,
+                        )
+                    )
+                ).scalar_one_or_none()
+                allow_existing_partner = paired_check is not None
+
+            evaluation = evaluate_two_order_batch(
+                existing=BatchOrderPoint(
+                    order_id=existing.id,
+                    restaurant_id=existing.restaurant_id,
+                    status=existing.status,
+                    pickup_lat=existing.pickup_lat,
+                    pickup_lng=existing.pickup_lng,
+                    delivery_lat=existing.delivery_lat,
+                    delivery_lng=existing.delivery_lng,
+                    batch_id=existing.batch_id,
+                ),
+                candidate=BatchOrderPoint(
+                    order_id=order.id,
+                    restaurant_id=order.restaurant_id,
+                    status=order.status,
+                    pickup_lat=order.pickup_lat,
+                    pickup_lng=order.pickup_lng,
+                    delivery_lat=order.delivery_lat,
+                    delivery_lng=order.delivery_lng,
+                    batch_id=order.batch_id,
+                ),
+                rider_capacity=rider_profile.capacity,
+                rider_lat=rider_lat,
+                rider_lng=rider_lng,
+                existing_load_count=len(existing_orders),
+                allow_existing_batch_partner=allow_existing_partner,
+                settings=resolved_settings,
+            )
+            if not evaluation.compatible:
+                logger.info(
+                    "Route batch acceptance rejected",
+                    extra={
+                        "offer_id": str(offer.id),
+                        "order_id": str(order.id),
+                        "existing_order_id": str(existing.id),
+                        "rider_id": str(rider_user.id),
+                        "reason": evaluation.rejection_reason,
+                    },
+                )
+                await _expire_incompatible_offer(
+                    session,
+                    offer=offer,
+                    job=job,
+                    db_now=db_now,
+                    reason=evaluation.rejection_reason or "incompatible",
+                )
+                raise AppError(
+                    status_code=409,
+                    code="BATCH_INCOMPATIBLE",
+                    message=(
+                        "Batch compatibility no longer holds: "
+                        f"{evaluation.rejection_reason or 'incompatible'}."
+                    ),
+                )
+
+            offer.is_batched = True
+            offer.batched_with_order_id = existing.id
+            offer.batch_sequence = evaluation.candidate_sequence
+            offer.batch_existing_sequence = evaluation.existing_sequence
+            offer.estimated_route_km = evaluation.combined_route_km
+            offer.estimated_detour_km = evaluation.extra_distance_km
+            order.batch_id = existing.batch_id or uuid4()
+            order.batch_sequence = evaluation.candidate_sequence
+
     offer.status = OfferStatus.ACCEPTED
     offer.accepted_at = db_now
     order.rider_id = rider_user.id
@@ -225,12 +390,27 @@ async def accept_rider_offer(
     # Publish strictly after PostgreSQL commit (only for new assignment, not idempotent retry).
     await publish_order_event(redis_client, order.id, "rider_assigned")
 
-    logger.info(
-        "Offer accepted and order assigned",
-        extra={
-            "offer_id": str(offer.id),
-            "order_id": str(order.id),
-            "rider_id": str(rider_user.id),
-        },
-    )
+    if offer.is_batched:
+        logger.info(
+            "Accepted batched dispatch offer",
+            extra={
+                "offer_id": str(offer.id),
+                "order_id": str(order.id),
+                "rider_id": str(rider_user.id),
+                "batched_with_order_id": str(offer.batched_with_order_id),
+                "batch_id": str(order.batch_id),
+                "batch_sequence": offer.batch_sequence,
+                "estimated_route_km": offer.estimated_route_km,
+                "estimated_detour_km": offer.estimated_detour_km,
+            },
+        )
+    else:
+        logger.info(
+            "Offer accepted and order assigned",
+            extra={
+                "offer_id": str(offer.id),
+                "order_id": str(order.id),
+                "rider_id": str(rider_user.id),
+            },
+        )
     return order

@@ -138,6 +138,8 @@ class OrderResponse(BaseModel):
     delivery_lng: float
     created_at: datetime
     updated_at: datetime
+    batch_id: UUID | None = None
+    batch_sequence: int | None = None
 
     @field_serializer("total")
     def _serialize_total(self, value: Decimal) -> int | float:

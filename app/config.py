@@ -111,6 +111,50 @@ class Settings(BaseSettings):
     rider_location_requests_per_minute: int = Field(default=120, gt=0)
     support_requests_per_minute: int = Field(default=30, gt=0)
 
+    # Route-compatible two-order batching (disabled by default)
+    enable_route_batching: bool = False
+    batch_require_same_restaurant: bool = True
+    batch_max_pickup_distance_km: float = Field(default=0.2, ge=0.0)
+    batch_max_dropoff_distance_km: float = Field(default=2.0, gt=0.0)
+    batch_max_extra_distance_km: float = Field(default=1.5, ge=0.0)
+    batch_max_detour_ratio: float = Field(default=1.35, ge=1.0)
+    batch_max_orders_per_batch: int = Field(default=2, ge=2, le=2)
+
+    # Surge-aware dispatch scheduling (disabled by default; operational priority only)
+    enable_surge_aware_dispatch: bool = False
+    surge_demand_supply_threshold: float = Field(default=1.5, gt=0.0)
+    surge_max_priority_boost: float = Field(default=30.0, ge=0.0)
+    surge_grid_size_deg: float = Field(default=0.01, gt=0.0)
+    surge_max_batch_lookahead: int = Field(default=64, gt=0, le=256)
+
+    # Explicit CORS allowlist (comma-separated origins; never wildcard with credentials)
+    cors_allow_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    # Interactive demo simulation controller (disabled by default; independent of eval mode)
+    enable_demo_endpoints: bool = False
+    demo_target_base_url: str = "http://127.0.0.1:8000"
+    demo_max_concurrent_runs: int = Field(default=1, ge=1, le=3)
+    demo_max_riders: int = Field(default=100, ge=1, le=500)
+    demo_max_orders: int = Field(default=300, ge=1, le=500)
+    demo_max_duration_seconds: int = Field(default=300, ge=10, le=600)
+    demo_run_retention_seconds: int = Field(default=1800, ge=60, le=86_400)
+    demo_allowed_presets: str = "quick,standard,stress"
+    demo_launch_requests_per_minute: int = Field(default=10, gt=0)
+
+    def parsed_cors_origins(self) -> list[str]:
+        """Return explicit non-wildcard CORS origins."""
+        return [
+            origin.strip().rstrip("/")
+            for origin in self.cors_allow_origins.split(",")
+            if origin.strip() and origin.strip() != "*"
+        ]
+
+    def parsed_demo_presets(self) -> list[str]:
+        """Return allowed demo preset names in lower-case."""
+        return [
+            name.strip().lower() for name in self.demo_allowed_presets.split(",") if name.strip()
+        ]
+
     @field_validator("groq_api_key", mode="before")
     @classmethod
     def _empty_string_to_none(cls, value: str | None) -> str | None:
@@ -124,6 +168,13 @@ class Settings(BaseSettings):
         "sse_heartbeat_seconds",
         "tracking_reconcile_interval_seconds",
         "groq_timeout_seconds",
+        "batch_max_pickup_distance_km",
+        "batch_max_dropoff_distance_km",
+        "batch_max_extra_distance_km",
+        "batch_max_detour_ratio",
+        "surge_demand_supply_threshold",
+        "surge_max_priority_boost",
+        "surge_grid_size_deg",
     )
     @classmethod
     def _ensure_finite_float(cls, value: float) -> float:

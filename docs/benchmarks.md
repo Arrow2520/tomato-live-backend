@@ -138,6 +138,60 @@ docker compose -p tomato-bench -f docker-compose.benchmark.yml down -v --remove-
 
 - **Mandatory M1–M7:** Implemented (M7 live Groq API verification deferred; tested with mocked Groq clients).
 - **Good-to-have G1–G2:** Implemented (dispatch race integration tests + reusable 200/300-order simulator & invariant auditor).
-- **Bonus implemented:** Distributed Redis-backed rate limiting (fixed-window Lua, fail-open on Redis outage).
-- **Bonus not yet implemented:** Route-compatible two-order batching, surge-aware assignment.
-- **Bottleneck notes:** Single Uvicorn worker handled `173.71 req/s` cleanly with ~80 MiB RAM on this host; increasing Docker RAM above `2 GiB` and running multiple API workers behind a reverse proxy is recommended only if scaling beyond evaluator workloads (e.g., concurrent SSE streams + high poll rates).
+- **Bonus implemented:** Distributed Redis-backed rate limiting (fixed-window Lua, fail-open on Redis outage), route-compatible two-order batching (`ENABLE_ROUTE_BATCHING=false`), and surge-aware dispatch priority (`ENABLE_SURGE_AWARE_DISPATCH=false`).
+- **Bottleneck notes:** Single Uvicorn worker handled `180.91 req/s` baseline and `171.36 req/s` batched cleanly on this host; increasing Docker RAM above `2 GiB` and running multiple API workers behind a reverse proxy is recommended only if scaling beyond evaluator workloads (e.g., concurrent SSE streams + high poll rates).
+
+---
+
+## Phase 8 — Route-Compatible Batching & Surge-Aware Dispatch Comparisons
+
+All Phase 8 runs executed on clean, reset `tomato-bench` stacks (`down -v && up -d`, `OFFER_EXPIRY_SECONDS=30`, `RIDER_OFFLINE_TIMEOUT_SECONDS=60`, `DISPATCH_RADIUS_KM=5.0`, Alembic `c82da7204f51`, accelerated pickup/delivery delays—not real-world road times).
+
+### Real Concurrency Fixes Discovered During Benchmarking
+
+1. **Stale incompatible batched offers:** In initial `v1` batching runs, when a partner order moved `READY → PICKED_UP` before acceptance of a pending batched offer, `accept_rider_offer` correctly returned `409 BATCH_INCOMPATIBLE` but rolled back without expiring the offer—causing repeated `409` retries. Fixed by immediately expiring the incompatible offer and waking its dispatch job (`_expire_incompatible_offer`) so redispatch happens right away.
+2. **PostgreSQL FK `FOR KEY SHARE` deadlock under batch load:** In `v2` stress runs (`100×200` and `100×300`), 1–2 transient `DeadlockDetectedError` (`HTTP 500`) occurred because PostgreSQL implicitly takes `FOR KEY SHARE` on `orders(A)` during `UPDATE offers` (`batched_with_order_id` FK), conflicting with `FOR UPDATE` held by `transition_order_status(A, PICKED_UP)` waiting on `rider_profiles(R)`. Fixed by switching row locks in `order_repository.py` and `dispatch_repository.py` to `FOR NO KEY UPDATE` (`with_for_update(key_share=True)`), preserving full mutual exclusion for all non-PK updates while eliminating FK `FOR KEY SHARE` conflicts.
+
+### Post-Fix Measured Results (All `0` Errors, `0` Violations, `0` Deadlocks)
+
+| Scenario | Flags (`batch` / `surge`) | Riders / Orders | Duration | HTTP Req/s | ≤120s (C/R/A/D) | Accepted Batched Offers (Batch UUIDs) | Avg Route / Detour (km) | Surge Boosted (Max Ratio / Boost) | DB Expired | Errors / Audits |
+| --- | --- | --- | ---: | ---: | --- | --- | --- | --- | ---: | --- |
+| Baseline (`087bd0852a4d`) | `false` / `false` | 100 / 200 | 66.84s | 180.91 | 200/200/200/200 | 0 (0) | n/a | 0 (n/a) | 0 | 0 / 12/12 + PASS |
+| Batch+Surge 200 (`f9b1de11445b`) | `true` / `true` | 100 / 200 | 66.80s | 171.36 | 200/200/200/200 | 50 (32) | 3.147 / 0.138 | 0 (0.062 / 0.0) | 17 | 0 / 12/12 + PASS |
+| Batch+Surge 300 (`844647173fcc`) | `true` / `true` | 100 / 300 | 97.64s | 159.77 | 300/300/300/300 | 37 (29) | 3.572 / 0.174 | 0 (0.081 / 0.0) | 36 | 0 / 18/18 + PASS |
+| Controlled Batching (`cb4e55b819c6`) | `true` / `false` | 4 / 12 (1 rest, held 4s) | 15.20s | 13.09 | 12/12/12/12 | 7 (4) | 3.269 / 0.114 | 0 (n/a) | 2 | 0 / 6/6 + PASS |
+| Surge Hotspot (`9e84d4a9cf34`) | `true` / `true` | 8 / 32 (2 rest, held 6s) | 17.86s | 26.49 | 32/32/32/32 | 19 (12) | 3.485 / 0.191 | 9 (13.000 / 30.0s) | 5 | 0 / 8/8 + PASS |
+
+### Authoritative DB-Side Latencies (ms) — Baseline vs. Batching+Surge
+
+| Scenario | `READY → first offer` p50 / p95 / p99 / max | `READY → assigned` p50 / p95 / p99 / max |
+| --- | --- | --- |
+| Baseline 100×200 (`false`/`false`) | 233.19 / 416.77 / 487.03 / 541.28 | 961.68 / 1529.27 / 1857.84 / 2031.61 |
+| Batch+Surge 100×200 (`true`/`true`) | 295.82 / 516.78 / 586.21 / 729.20 | 1161.73 / 2444.25 / 3240.10 / 4811.23 |
+| Batch+Surge 100×300 (`true`/`true`) | 323.24 / 637.84 / 1037.48 / 1373.84 | 1311.11 / 3311.64 / 5412.28 / 9035.21 |
+| Controlled Batching 4×12 | 272.07 / 7641.23 / 8657.98 / 8912.16 | 3535.06 / 8652.07 / 9038.80 / 9135.48 |
+| Surge Hotspot 8×32 | 2395.61 / 11382.33 / 11596.15 / 11691.32 | 6807.01 / 11754.90 / 11934.21 / 11943.23 |
+
+### Trade-Off & Default-Flag Decision
+
+- **Both flags remain `false` by default.** Enabling batching + surge preserved 100% completion within 120s (`300/300` delivered in `97.64s`), zero invariant violations, and very low extra detour (`0.138–0.191 km` average across formed batches), while adding modest revalidation/expiry churn (`17–36` fast `BATCH_INCOMPATIBLE` expirations + redispatches) and slightly higher tail assignment latency compared to solo nearest-rider dispatch.
+- Note that in the uncongested `100×200` and `100×300` runs, 100 riders with capacity 2 (`200` slots) kept local demand/supply ratios well below `1.5` (`max_surge_ratio=0.062–0.081`), so surge boosting correctly stayed inactive (`0` boosts); in the oversubscribed hotspot (`8×32`), demand/supply reached `13.0` and `9` offers received the bounded `30.0s` priority boost.
+- Note on `distinct_batches_orders`: counts distinct `orders.batch_id` values written on the second-accepted order of each batch; `batched_offers_accepted` counts total accepted offers carrying `is_batched=true`.
+
+### Reproducing Phase 8 Benchmarks
+
+```powershell
+$env:ENABLE_ROUTE_BATCHING = "true"
+$env:ENABLE_SURGE_AWARE_DISPATCH = "true"
+$env:ENABLE_RATE_LIMITING = "false"
+docker compose -p tomato-bench -f docker-compose.benchmark.yml up --build -d
+
+.venv\Scripts\python.exe scripts\simulator.py `
+  --base-url http://127.0.0.1:8001 --riders 100 --orders 300 --restaurants 10 --customers 200 `
+  --rider-capacity 2 --arrival-window-seconds 90 --sla-window-seconds 120 --timeout-seconds 240 `
+  --ping-interval-seconds 5 --offer-poll-interval-seconds 0.5 --seed 303 `
+  --audit-database-url "postgresql://bench:bench_ephemeral_password@127.0.0.1:5433/tomato_bench" `
+  --audit-interval-seconds 5
+
+docker compose -p tomato-bench -f docker-compose.benchmark.yml down -v --remove-orphans
+```

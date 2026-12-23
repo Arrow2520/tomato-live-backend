@@ -15,7 +15,7 @@ __pycache__
 htmlcov
 tests
 docs
-scripts
+frontend
 README.md
 LICENSE
 docker-compose.yml

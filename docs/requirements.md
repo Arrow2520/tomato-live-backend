@@ -2,7 +2,7 @@
 
 This document captures the mandatory hackathon requirements for **Tomato Live** (Accio India AI Open). It serves as the authoritative contract for all implementation phases.
 
-> **Current Phase:** Phase 7 (Simulator, stress testing, invariant auditing, and Redis-backed distributed rate limiting). Phases 1–7 are implemented; live Groq API verification, route-compatible batching, surge-aware assignment, frontend, and cloud deployment remain pending.
+> **Current Phase:** Phase 9 (Minimal React frontend operations dashboard + gated server-side demo simulation controller). Phases 1–9 are implemented; live Groq API verification and Phase 10 cloud deployment remain pending.
 
 ---
 
@@ -90,6 +90,9 @@ Operational endpoints (implemented in Phase 1):
 Bonus endpoints / capabilities implemented:
 
 - **Phase 7:** Atomic Redis-backed distributed rate limiting on auth, order creation, rider location updates, and AI support endpoints (exempting health checks, OpenAPI docs, payment webhooks, eval actor provisioning, and rider offer polling).
+- **Phase 8 (opt-in, default `false`):**
+  - Route-compatible two-order batching (`ENABLE_ROUTE_BATCHING`) using Haversine + road-distance approximation, conservative same-restaurant/READY-only pairing, optimal stop sequencing, route-aware second-stop ETA (`ESTIMATED_BATCHED`), and deadlock-free offer-time/accept-time revalidation.
+  - Surge-aware dispatch priority (`ENABLE_SURGE_AWARE_DISPATCH`) using bounded grid-cell demand-to-supply ratios and starvation-free wait-time aging (operational priority only; no customer fees or price changes).
 
 ---
 

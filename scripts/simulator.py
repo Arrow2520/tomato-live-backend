@@ -329,6 +329,14 @@ class SimulationEngine:
         self._accept_gate = asyncio.Event()
         self._all_orders_dispatched = asyncio.Event()
 
+    def get_order_customer_token(self, order_id: str) -> str | None:
+        """Return the synthetic customer JWT for server-side demo proxies only.
+
+        Never include the returned token in events, responses, or logs.
+        """
+        state = self._orders.get(order_id)
+        return state.customer_token if state is not None else None
+
     async def _emit(self, event_type: str, **data: Any) -> None:
         if self._progress_callback is None:
             return
@@ -462,6 +470,21 @@ class SimulationEngine:
         self._orders[order_id] = state
         if resp.status_code == 201:
             self._unique_orders_created += 1
+        await self._emit(
+            "order_created",
+            order_id=order_id,
+            restaurant_id=state.restaurant_id,
+            customer_id=state.customer_id,
+            total=state.total,
+            pickup_lat=state.pickup_lat,
+            pickup_lng=state.pickup_lng,
+            delivery_lat=state.delivery_lat,
+            delivery_lng=state.delivery_lng,
+            status="PLACED",
+            payment_status="PENDING",
+            batch_id=data.get("batch_id"),
+            batch_sequence=data.get("batch_sequence"),
+        )
 
         # Optional duplicate order creation request to exercise idempotency protection.
         if (
@@ -507,11 +530,13 @@ class SimulationEngine:
         if wh_resp is not None and wh_resp.status_code == 200:
             state.paid = True
             self._orders_paid += 1
+            await self._emit("order_paid", order_id=order_id, payment_status="SUCCEEDED")
         elif wh_resp is None:
             reconciled = await self._reconcile_order(client, state)
             if reconciled and reconciled.get("payment_status") == "SUCCEEDED":
                 state.paid = True
                 self._orders_paid += 1
+                await self._emit("order_paid", order_id=order_id, payment_status="SUCCEEDED")
             else:
                 return
         else:
@@ -559,6 +584,7 @@ class SimulationEngine:
         if acc_resp is not None and acc_resp.status_code == 200:
             state.accepted = True
             self._orders_accepted += 1
+            await self._emit("order_accepted", order_id=order_id, status="ACCEPTED")
         elif acc_resp is None:
             reconciled = await self._reconcile_order(client, state)
             if reconciled and reconciled.get("status") in (
@@ -569,6 +595,7 @@ class SimulationEngine:
             ):
                 state.accepted = True
                 self._orders_accepted += 1
+                await self._emit("order_accepted", order_id=order_id, status="ACCEPTED")
             else:
                 return
         else:
@@ -590,11 +617,13 @@ class SimulationEngine:
         if rdy_resp is not None and rdy_resp.status_code == 200:
             state.ready_at_mono = time.monotonic()
             self._orders_ready += 1
+            await self._emit("order_ready", order_id=order_id, status="READY")
         elif rdy_resp is None:
             reconciled = await self._reconcile_order(client, state)
             if reconciled and reconciled.get("status") in ("READY", "PICKED_UP", "DELIVERED"):
                 state.ready_at_mono = time.monotonic()
                 self._orders_ready += 1
+                await self._emit("order_ready", order_id=order_id, status="READY")
         else:
             self._record_error(
                 f"ready_order[{state.index}]",
@@ -640,7 +669,18 @@ class SimulationEngine:
                 json={"lat": rider.lat, "lng": rider.lng},
                 headers={"Authorization": f"Bearer {rider.token}"},
             )
-            if resp is not None and resp.status_code != 200:
+            if resp is not None and resp.status_code == 200:
+                await self._emit(
+                    "rider_location",
+                    rider_id=rider.rider_id,
+                    lat=rider.lat,
+                    lng=rider.lng,
+                    online=True,
+                    active_order_count=len(rider.active_orders),
+                    capacity=rider.capacity,
+                    last_seen=datetime.now(tz=UTC).isoformat(),
+                )
+            elif resp is not None and resp.status_code != 200:
                 self._record_error(
                     f"location[{rider.rider_id[:8]}]",
                     f"HTTP {resp.status_code} {self._error_code(resp)}",
@@ -674,11 +714,27 @@ class SimulationEngine:
             if pu_resp is not None and pu_resp.status_code == 200:
                 state.picked_up = True
                 self._orders_picked_up += 1
+                await self._emit(
+                    "order_picked_up",
+                    order_id=order_id,
+                    rider_id=rider.rider_id,
+                    status="PICKED_UP",
+                    lat=rider.lat,
+                    lng=rider.lng,
+                )
             elif pu_resp is None:
                 reconciled = await self._reconcile_order(client, state)
                 if reconciled and reconciled.get("status") in ("PICKED_UP", "DELIVERED"):
                     state.picked_up = True
                     self._orders_picked_up += 1
+                    await self._emit(
+                        "order_picked_up",
+                        order_id=order_id,
+                        rider_id=rider.rider_id,
+                        status="PICKED_UP",
+                        lat=rider.lat,
+                        lng=rider.lng,
+                    )
                 else:
                     return
             else:
@@ -702,11 +758,27 @@ class SimulationEngine:
             if del_resp is not None and del_resp.status_code == 200:
                 state.delivered_at_mono = time.monotonic()
                 self._orders_delivered += 1
+                await self._emit(
+                    "order_delivered",
+                    order_id=order_id,
+                    rider_id=rider.rider_id,
+                    status="DELIVERED",
+                    lat=rider.lat,
+                    lng=rider.lng,
+                )
             elif del_resp is None:
                 reconciled = await self._reconcile_order(client, state)
                 if reconciled and reconciled.get("status") == "DELIVERED":
                     state.delivered_at_mono = time.monotonic()
                     self._orders_delivered += 1
+                    await self._emit(
+                        "order_delivered",
+                        order_id=order_id,
+                        rider_id=rider.rider_id,
+                        status="DELIVERED",
+                        lat=rider.lat,
+                        lng=rider.lng,
+                    )
             else:
                 self._record_error(
                     f"deliver[{order_id[:8]}]",
@@ -762,6 +834,12 @@ class SimulationEngine:
                         if offer_id not in self._offer_ids_seen:
                             self._offer_ids_seen.add(offer_id)
                             self._offers_observed += 1
+                            await self._emit(
+                                "offer_observed",
+                                order_id=order_id,
+                                offer_id=offer_id,
+                                rider_id=rider.rider_id,
+                            )
                         if state is not None and state.first_observed_offer_mono is None:
                             state.first_observed_offer_mono = now_mono
                             if state.ready_at_mono is not None:
@@ -782,6 +860,7 @@ class SimulationEngine:
                             continue
                         if acc_resp.status_code == 200:
                             accept_mono = time.monotonic()
+                            acc_body = acc_resp.json()
                             rider.pending_seen_offers.discard(offer_id)
                             rider.seen_offer_to_order.pop(offer_id, None)
 
@@ -792,6 +871,7 @@ class SimulationEngine:
                                 self._assigned_order_owners[order_id] = rider.rider_id
                                 self._orders_assigned += 1
 
+                            ready_to_assign_ms: float | None = None
                             if state is not None:
                                 state.assigned_at_mono = accept_mono
                                 state.assigned_rider_id = rider.rider_id
@@ -800,9 +880,21 @@ class SimulationEngine:
                                 if usage > self._max_observed_capacity_usage:
                                     self._max_observed_capacity_usage = usage
                                 if state.ready_at_mono is not None:
+                                    ready_to_assign_ms = round(
+                                        (accept_mono - state.ready_at_mono) * 1000.0, 2
+                                    )
                                     self._ready_to_assign_ms.append(
                                         (accept_mono - state.ready_at_mono) * 1000.0
                                     )
+                                await self._emit(
+                                    "order_assigned",
+                                    order_id=order_id,
+                                    rider_id=rider.rider_id,
+                                    status="READY",
+                                    batch_id=acc_body.get("batch_id"),
+                                    batch_sequence=acc_body.get("batch_sequence"),
+                                    ready_to_assign_ms=ready_to_assign_ms,
+                                )
                                 task = asyncio.create_task(
                                     self._fulfill_order(client, rider, state)
                                 )
@@ -813,12 +905,28 @@ class SimulationEngine:
                             if err_code == "OFFER_EXPIRED":
                                 self._offers_expired += 1
                                 self._expected_race_conflicts += 1
+                                await self._emit(
+                                    "offer_expired",
+                                    order_id=order_id,
+                                    offer_id=offer_id,
+                                    rider_id=rider.rider_id,
+                                    reason="OFFER_EXPIRED",
+                                )
                             elif err_code in (
                                 "ORDER_ALREADY_ASSIGNED",
                                 "OFFER_NOT_AVAILABLE",
                                 "RIDER_CAPACITY_EXCEEDED",
+                                "BATCH_INCOMPATIBLE",
                             ):
                                 self._expected_race_conflicts += 1
+                                if err_code == "BATCH_INCOMPATIBLE":
+                                    await self._emit(
+                                        "offer_expired",
+                                        order_id=order_id,
+                                        offer_id=offer_id,
+                                        rider_id=rider.rider_id,
+                                        reason="BATCH_INCOMPATIBLE",
+                                    )
                             else:
                                 self._record_error(
                                     f"accept_offer[{offer_id[:8]}]",
@@ -910,7 +1018,8 @@ class SimulationEngine:
         )
         timeout = httpx.Timeout(self.config.request_timeout_seconds)
 
-        await self._emit("started", config=asdict(self.config))
+        safe_config = {k: v for k, v in asdict(self.config).items() if k != "webhook_secret"}
+        await self._emit("started", config=safe_config)
 
         async with httpx.AsyncClient(
             base_url=self.config.base_url.rstrip("/"),
@@ -976,6 +1085,16 @@ class SimulationEngine:
                 riders=len(self._riders),
                 restaurants=len(restaurants_raw),
                 customers=len(customers_raw),
+                rider_positions=[
+                    {
+                        "rider_id": r.rider_id,
+                        "lat": r.lat,
+                        "lng": r.lng,
+                        "capacity": r.capacity,
+                        "online": True,
+                    }
+                    for r in self._riders
+                ],
             )
 
             bg_tasks: list[asyncio.Task[Any]] = []

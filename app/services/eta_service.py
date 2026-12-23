@@ -93,3 +93,62 @@ def estimate_order_eta(
         return max(0, round(travel_seconds)), "ESTIMATED"
 
     return None, "UNAVAILABLE"
+
+
+def estimate_batched_second_stop_eta(
+    *,
+    status: OrderStatus,
+    rider_online: bool | None,
+    rider_lat: float | None,
+    rider_lng: float | None,
+    pickup_lat: float,
+    pickup_lng: float,
+    first_stop_lat: float,
+    first_stop_lng: float,
+    first_stop_status: OrderStatus,
+    delivery_lat: float,
+    delivery_lng: float,
+    average_speed_kmh: float = 20.0,
+    road_distance_factor: float = 1.3,
+    pickup_buffer_seconds: int = 120,
+    handoff_buffer_seconds: int = 60,
+) -> tuple[int | None, str]:
+    """Estimate ETA for the 2nd delivery stop of a two-order batch.
+
+    Includes travel to the preceding active stop plus a small dropoff handoff buffer.
+    """
+    if rider_online is not True:
+        return None, "RIDER_OFFLINE"
+    if rider_lat is None or rider_lng is None:
+        return None, "LOCATION_UNAVAILABLE"
+
+    if status == OrderStatus.READY:
+        distance_km = (
+            haversine_km(rider_lat, rider_lng, pickup_lat, pickup_lng)
+            + haversine_km(pickup_lat, pickup_lng, first_stop_lat, first_stop_lng)
+            + haversine_km(first_stop_lat, first_stop_lng, delivery_lat, delivery_lng)
+        ) * road_distance_factor
+        travel_seconds = (distance_km / average_speed_kmh) * 3600.0
+        return (
+            max(0, round(travel_seconds) + pickup_buffer_seconds + handoff_buffer_seconds),
+            "ESTIMATED_BATCHED",
+        )
+
+    if status == OrderStatus.PICKED_UP:
+        if first_stop_status == OrderStatus.READY:
+            distance_km = (
+                haversine_km(rider_lat, rider_lng, pickup_lat, pickup_lng)
+                + haversine_km(pickup_lat, pickup_lng, first_stop_lat, first_stop_lng)
+                + haversine_km(first_stop_lat, first_stop_lng, delivery_lat, delivery_lng)
+            ) * road_distance_factor
+            extra_buffer = pickup_buffer_seconds + handoff_buffer_seconds
+        else:
+            distance_km = (
+                haversine_km(rider_lat, rider_lng, first_stop_lat, first_stop_lng)
+                + haversine_km(first_stop_lat, first_stop_lng, delivery_lat, delivery_lng)
+            ) * road_distance_factor
+            extra_buffer = handoff_buffer_seconds
+        travel_seconds = (distance_km / average_speed_kmh) * 3600.0
+        return max(0, round(travel_seconds) + extra_buffer), "ESTIMATED_BATCHED"
+
+    return None, "UNAVAILABLE"

@@ -113,10 +113,15 @@ async def get_order_by_id(
     *,
     for_update: bool = False,
 ) -> Order | None:
-    """Fetch an order by ID, optionally acquiring a PostgreSQL row-level FOR UPDATE lock."""
+    """Fetch an order by ID, optionally acquiring a FOR NO KEY UPDATE row lock.
+
+    Uses `FOR NO KEY UPDATE` (key_share=True in SQLAlchemy) so concurrent updates
+    to non-PK columns remain strictly serialized while never deadlocking against
+    PostgreSQL's implicit FK `FOR KEY SHARE` checks on `orders.id`.
+    """
     stmt = select(Order).where(Order.id == order_id)
     if for_update:
-        stmt = stmt.with_for_update()
+        stmt = stmt.with_for_update(key_share=True)
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
 

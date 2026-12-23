@@ -187,3 +187,69 @@ When `GROQ_API_KEY` is missing or Groq times out, rate-limits, errors, or return
 - Returns HTTP `429` using the standard `{"error": {"code": "RATE_LIMITED", "message": "..."}}` envelope with `Retry-After` and `X-RateLimit-*` headers.
 - **Redis failure behavior:** fails open with a warning log on Redis transport errors so a transient Redis outage does not block API traffic. Authoritative PostgreSQL locking, idempotency, and payment verification remain enforced, and dispatch/offer acceptance continue to fail closed on Redis outages.
 - **Known limitation:** Fixed-window counters can permit brief boundary bursts across adjacent minute boundaries; sliding-window or token-bucket algorithms can be substituted later if stricter smoothing is required. Reverse-proxy deployments must configure trusted proxy headers at the ASGI layer (e.g., Uvicorn `--proxy-headers` with explicit `--forwarded-allow-ips`).
+
+## Phase 8 — Route-Compatible Two-Order Batching & Surge-Aware Dispatch
+
+Both features are strictly **opt-in** (`ENABLE_ROUTE_BATCHING=false`, `ENABLE_SURGE_AWARE_DISPATCH=false`) so default nearest-available-rider dispatch remains unchanged unless explicitly enabled.
+
+### Conservative Two-Order Batching Policy (`app/services/batching_service.py`)
+
+When `ENABLE_ROUTE_BATCHING=true` and an eligible candidate rider already holds `1` active/reserved order (and has `capacity >= 2`), the worker evaluates route compatibility instead of blindly assigning a second order:
+
+- **Eligibility gates:** Rider `capacity >= 2`, total load `< 2` (never a 3-order batch), existing order still `READY` (not yet `PICKED_UP`), existing order not already batched (unless accepting the exact paired second half of an already-formed batch), same restaurant by default (`BATCH_REQUIRE_SAME_RESTAURANT=true`), pickup distance `<= BATCH_MAX_PICKUP_DISTANCE_KM` (`0.2 km`), dropoff distance `<= BATCH_MAX_DROPOFF_DISTANCE_KM` (`2.0 km`).
+- **Permutation evaluation:** Evaluates both dropoff orders (`existing → candidate` and `candidate → existing`) using `haversine_km * eta_road_distance_factor` (zero external mapping APIs). Selects the shorter combined route (ties favor the existing order for fairness).
+- **Detour bounds:** Rejects batches where extra distance imposed on the existing order exceeds `BATCH_MAX_EXTRA_DISTANCE_KM` (`1.5 km`) or detour ratio exceeds `BATCH_MAX_DETOUR_RATIO` (`1.35`).
+- **No artificial hold:** Solo dispatchable orders are never delayed to wait for a batching partner.
+- **Metadata persistence (Alembic `c82da7204f51`):** Lightweight nullable columns on `orders` (`batch_id`, `batch_sequence`) and `offers` (`is_batched`, `batched_with_order_id`, `batch_sequence`, `batch_existing_sequence`, `estimated_route_km`, `estimated_detour_km`, `surge_ratio`, `surge_priority_boost`) with explicit PostgreSQL `CHECK` constraints and partial indexes. No unnecessary new tables.
+
+### Deadlock-Free Concurrency & Revalidation Protocol
+
+Every transaction preserves the exact canonical lock order and locks **at most one row per table**:
+
+1. `orders` (target order only — never a secondary order row!)
+2. `dispatch_jobs` (target order's job only)
+3. `rider_profiles` (target rider only)
+4. `offers` (target order's offers only)
+
+- `order_service.transition_order_status` acquires `rider_profiles(rider_id)` strictly at position 3 during `PICKED_UP` and `CANCELLED` (when `order.rider_id` is set), serializing state changes against concurrent batch offer creation and acceptance with zero circular lock edges possible.
+- `accept_rider_offer` revalidates batch compatibility under the rider lock using `get_rider_existing_batch_orders()` (unlocked read serialized by `rider_profiles`). If the partner transitioned `READY → PICKED_UP` before acceptance, acceptance is rejected with `409 BATCH_INCOMPATIBLE`. If the partner was cancelled/delivered and the rider is empty, the order safely proceeds solo.
+- No secondary `orders` row is ever updated during acceptance or cancellation. Partner stop lookups read accepted batched `offers`, so cancelling one order automatically degrades the remaining order's SSE ETA back to solo `ESTIMATED`.
+- **Route-aware SSE ETA:** `TrackingSnapshot` adds optional backward-compatible fields `is_batched` and `batch_sequence` (never exposing the partner customer's `order_id`). Orders scheduled as stop #2 use `estimate_batched_second_stop_eta()` (`eta_reason="ESTIMATED_BATCHED"`), accounting for the preceding active stop plus a `60s` handoff buffer.
+
+### Surge-Aware Dispatch Scheduling (`app/services/surge_service.py`)
+
+Operational priority ONLY—never modifies customer prices, fees, order totals, or nearest-eligible-rider selection for an individual order:
+
+1. Bounded lookahead reads up to `SURGE_MAX_BATCH_LOOKAHEAD` (`64`) due `dispatch_jobs`.
+2. Buckets pickup coordinates into coarse grid cells (`SURGE_GRID_SIZE_DEG=0.01`, ~1.1 km latitude).
+3. Runs **one** bounded PostgreSQL query for local unassigned `READY` demand counts in the active bounding box.
+4. Runs **one** Redis `GEOSEARCH` per distinct active cell (never per order) plus **one** batched PostgreSQL capacity check to measure online riders with remaining capacity.
+5. Computes `ratio = demand / available_supply` (bounded `min(demand, 10.0)` with `zero_supply=true` when supply is `0`) and bounded priority boost `clamp((ratio - threshold) / threshold, 0, 1) * SURGE_MAX_PRIORITY_BOOST`.
+6. Claims due jobs via `FOR UPDATE SKIP LOCKED` ordered by `priority_score = wait_seconds + boost` descending (ties broken by FIFO `run_at`, `created_at`, `order_id`).
+- **Starvation freedom:** Because `boost <= SURGE_MAX_PRIORITY_BOOST` (default `30s`), any older order always overtakes a newer surge order once `wait_seconds > SURGE_MAX_PRIORITY_BOOST`.
+- **Safe fallback:** Any Redis or DB error during surge scoring logs a warning and falls back immediately to standard FIFO claiming.
+
+### Known Limitations (Phase 8)
+
+- Batching uses straight-line Haversine × road factor rather than live road graphs or traffic data.
+- Batching conservatively excludes already-`PICKED_UP` orders to avoid mid-trip route disruption.
+- Surge scoring operates within the bounded lookahead window (`64` due jobs) rather than global fleet optimization.
+- Single-city grid cells approximate local catchment areas and do not model bridges/barriers or restaurant prep times.
+
+## Phase 9 — Demo Simulation Controller & Operations Frontend
+
+### Server-Side Demo Controller (`app/api/demo.py`, `app/services/demo_service.py`)
+
+- Gated independently by `ENABLE_DEMO_ENDPOINTS=false` (all `/api/demo/*` endpoints return `404` when disabled, even when `ENABLE_EVAL_ENDPOINTS=true`).
+- Reuses `scripts/simulator.py::SimulationEngine` directly (packaged into the Docker image alongside `scripts/invariant_auditor.py`). Zero duplicated simulation logic exists in the frontend.
+- **Process-local single-instance state:** Active and recent run snapshots live in process memory (`_MAX_RETAINED_RUNS=5`, `_MAX_EVENTS_PER_RUN=400`, pruned after `DEMO_RUN_RETENTION_SECONDS`). Deploy the demo controller as a **single API replica**; multi-replica sharing is not claimed.
+- **Run isolation & secret safety:** Every `POST /api/demo/runs` mints a cryptographically random `run_token` (`secrets.token_urlsafe(32)`) returned once and validated in constant time via the `X-Demo-Run-Token` header (never accepted in URL query parameters or logged). Synthetic actor JWTs remain strictly server-side inside `SimulationEngine` and are attached only inside the run-scoped tracking SSE proxy (`GET /api/demo/runs/{run_id}/orders/{order_id}/track`) and support proxy (`POST /api/demo/runs/{run_id}/orders/{order_id}/support`).
+- **CORS:** Explicit non-wildcard allowlist via `CORS_ALLOW_ORIGINS` with `allow_credentials=False`.
+- **Deployment separation (Phase 10):** Run the public demo UI against an isolated demo backend/PostgreSQL/Redis/worker deployment (`docker-compose.demo.yml` locally) so synthetic demo actors never interfere with automated evaluation workloads.
+
+### Frontend (`frontend/`)
+
+- React 18, TypeScript, Vite, Tailwind CSS, Lucide icons, and Leaflet (with automatic interactive SVG coordinate grid fallback if external OpenStreetMap tiles fail).
+- Configured exclusively via public `VITE_API_BASE_URL` (no secrets in `VITE_*` variables).
+- Streams one aggregate simulation progress SSE connection (`GET /api/demo/runs/{run_id}/events`) plus one selected-order tracking SSE connection when inspecting an order drawer, both using authenticated `fetch` streaming readers with `AbortController` cleanup.
+- Clearly distinguishes historical measured benchmark results (`docs/benchmarks.md`, accelerated local runs) from live simulation metrics, and displays `"Not measured"` whenever invariant audit data is unavailable.

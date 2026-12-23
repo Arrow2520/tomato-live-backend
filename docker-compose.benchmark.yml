@@ -68,6 +68,8 @@ services:
       DISPATCH_RADIUS_KM: "5.0"
       GROQ_API_KEY: ""
       ENABLE_RATE_LIMITING: ${ENABLE_RATE_LIMITING:-false}
+      ENABLE_ROUTE_BATCHING: ${ENABLE_ROUTE_BATCHING:-false}
+      ENABLE_SURGE_AWARE_DISPATCH: ${ENABLE_SURGE_AWARE_DISPATCH:-false}
     ports:
       - "127.0.0.1:8001:8000"
     depends_on:
@@ -109,6 +111,8 @@ services:
       DISPATCH_RADIUS_KM: "5.0"
       DISPATCH_WORKER_CONCURRENCY: "16"
       GROQ_API_KEY: ""
+      ENABLE_ROUTE_BATCHING: ${ENABLE_ROUTE_BATCHING:-false}
+      ENABLE_SURGE_AWARE_DISPATCH: ${ENABLE_SURGE_AWARE_DISPATCH:-false}
     depends_on:
       migrate:
         condition: service_completed_successfully

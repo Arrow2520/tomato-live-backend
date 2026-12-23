@@ -153,16 +153,19 @@ async def list_offers_endpoint(
 async def accept_offer_endpoint(
     rider_id: UUID,
     offer_id: UUID,
+    request: Request,
     current_user: Annotated[User, Depends(require_roles(UserRole.RIDER))],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     redis_client: Annotated[Redis, Depends(get_redis)],
 ) -> OrderResponse:
     """Atomically accept a pending offer and convert its reservation into an active assignment."""
     _ensure_self_rider(current_user, rider_id)
+    settings: Settings = request.app.state.settings
     order = await accept_rider_offer(
         session,
         redis_client,
         rider_user=current_user,
         offer_id=offer_id,
+        settings=settings,
     )
     return OrderResponse.model_validate(order)

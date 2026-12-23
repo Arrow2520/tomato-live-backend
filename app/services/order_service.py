@@ -16,6 +16,7 @@ from app.repositories.dispatch_repository import (
     get_active_order_offers,
     get_db_clock_now,
     get_dispatch_job_by_order_id,
+    lock_rider_profile_with_active_flag,
 )
 from app.repositories.order_repository import (
     add_status_history,
@@ -378,15 +379,21 @@ async def transition_order_status(
         order.ready_at = now
         await create_dispatch_job_if_absent(session, order_id=order.id, run_at=now)
     elif target_status == OrderStatus.PICKED_UP:
+        # Canonical lock order: Order (pos 1, held) -> RiderProfile (pos 3).
+        # Serializes pickup against concurrent batch offer creation/acceptance.
+        if order.rider_id is not None:
+            await lock_rider_profile_with_active_flag(session, order.rider_id)
         order.picked_up_at = now
     elif target_status == OrderStatus.DELIVERED:
         order.delivered_at = now
     elif target_status == OrderStatus.CANCELLED:
         order.cancelled_at = now
-        # Follow strict lock order: Order (already held) -> DispatchJob -> Offer.
+        # Strict canonical lock order: Order (1, held) -> DispatchJob (2) -> Rider (3) -> Offer (4).
         job = await get_dispatch_job_by_order_id(session, order.id, for_update=True)
         if job is not None and job.status.value in {"PENDING", "PROCESSING"}:
             await cancel_dispatch_job(session, job=job)
+        if order.rider_id is not None:
+            await lock_rider_profile_with_active_flag(session, order.rider_id)
         pending_offer, _ = await get_active_order_offers(session, order.id, for_update=True)
         if pending_offer is not None:
             pending_offer.status = OfferStatus.CANCELLED

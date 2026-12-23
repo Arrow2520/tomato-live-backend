@@ -7,6 +7,7 @@ from enum import StrEnum
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     Double,
@@ -107,10 +108,19 @@ class Order(TimestampMixin, Base):
             "OR payment_status = 'SUCCEEDED'",
             name="payment_required_for_progress",
         ),
+        CheckConstraint(
+            "batch_sequence IS NULL OR batch_sequence IN (1, 2)",
+            name="batch_sequence_range",
+        ),
         Index("ix_orders_customer_created", "customer_id", "created_at"),
         Index("ix_orders_restaurant_status_created", "restaurant_id", "status", "created_at"),
         Index("ix_orders_rider_status", "rider_id", "status"),
         Index("ix_orders_status_created", "status", "created_at"),
+        Index(
+            "ix_orders_batch_id",
+            "batch_id",
+            postgresql_where=text("batch_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -153,6 +163,8 @@ class Order(TimestampMixin, Base):
     picked_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    batch_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     status_history: Mapped[list["OrderStatusHistory"]] = relationship(
         back_populates="order",
@@ -169,6 +181,7 @@ class Order(TimestampMixin, Base):
     offers: Mapped[list["Offer"]] = relationship(
         back_populates="order",
         cascade="all, delete-orphan",
+        foreign_keys="Offer.order_id",
     )
 
 
@@ -284,6 +297,30 @@ class Offer(Base):
     __table_args__ = (
         CheckConstraint("distance_km >= 0", name="distance_non_negative"),
         CheckConstraint("expires_at > created_at", name="expires_after_created"),
+        CheckConstraint(
+            "batch_sequence IS NULL OR batch_sequence IN (1, 2)",
+            name="batch_sequence_range",
+        ),
+        CheckConstraint(
+            "batch_existing_sequence IS NULL OR batch_existing_sequence IN (1, 2)",
+            name="batch_existing_sequence_range",
+        ),
+        CheckConstraint(
+            "estimated_route_km IS NULL OR estimated_route_km >= 0",
+            name="estimated_route_non_negative",
+        ),
+        CheckConstraint(
+            "estimated_detour_km IS NULL OR estimated_detour_km >= 0",
+            name="estimated_detour_non_negative",
+        ),
+        CheckConstraint(
+            "surge_ratio IS NULL OR surge_ratio >= 0",
+            name="surge_ratio_non_negative",
+        ),
+        CheckConstraint(
+            "surge_priority_boost IS NULL OR surge_priority_boost >= 0",
+            name="surge_boost_non_negative",
+        ),
         Index(
             "uq_offers_one_pending_per_order",
             "order_id",
@@ -303,6 +340,11 @@ class Offer(Base):
             "status",
             "expires_at",
             postgresql_where=text("status = 'PENDING'"),
+        ),
+        Index(
+            "ix_offers_batched_with_order",
+            "batched_with_order_id",
+            postgresql_where=text("batched_with_order_id IS NOT NULL"),
         ),
     )
 
@@ -332,5 +374,22 @@ class Offer(Base):
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_batched: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+    batched_with_order_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("orders.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    batch_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    batch_existing_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated_route_km: Mapped[float | None] = mapped_column(Double, nullable=True)
+    estimated_detour_km: Mapped[float | None] = mapped_column(Double, nullable=True)
+    surge_ratio: Mapped[float | None] = mapped_column(Double, nullable=True)
+    surge_priority_boost: Mapped[float | None] = mapped_column(Double, nullable=True)
 
-    order: Mapped[Order] = relationship(back_populates="offers")
+    order: Mapped[Order] = relationship(back_populates="offers", foreign_keys=[order_id])

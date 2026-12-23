@@ -1,0 +1,125 @@
+# Isolated local demo stack for Tomato Live Phase 9 frontend + /api/demo controller.
+# Keeps demo riders, orders, and dispatch jobs completely separate from dev & eval data!
+#   docker compose -p tomato-demo -f docker-compose.demo.yml up --build -d
+#   docker compose -p tomato-demo -f docker-compose.demo.yml down -v
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: "no"
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo_ephemeral_password
+      POSTGRES_DB: tomato_demo
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d tomato_demo"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 3s
+
+  redis:
+    image: redis:7-alpine
+    restart: "no"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+      start_period: 3s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    healthcheck:
+      disable: true
+    environment:
+      APP_ENV: development
+      DEBUG: "false"
+      DATABASE_URL: postgresql+asyncpg://demo:demo_ephemeral_password@postgres:5432/tomato_demo
+      REDIS_URL: redis://redis:6379/0
+      GROQ_API_KEY: ""
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    environment:
+      APP_ENV: development
+      DEBUG: "false"
+      DATABASE_URL: postgresql+asyncpg://demo:demo_ephemeral_password@postgres:5432/tomato_demo
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: demo-ephemeral-jwt-secret-key-at-least-32-chars
+      ENABLE_EVAL_ENDPOINTS: "true"
+      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+      ENABLE_RATE_LIMITING: "true"
+      ENABLE_ROUTE_BATCHING: ${ENABLE_ROUTE_BATCHING:-true}
+      ENABLE_SURGE_AWARE_DISPATCH: ${ENABLE_SURGE_AWARE_DISPATCH:-true}
+      ENABLE_DEMO_ENDPOINTS: "true"
+      DEMO_TARGET_BASE_URL: http://127.0.0.1:8000
+      DEMO_MAX_CONCURRENT_RUNS: "1"
+      DEMO_MAX_RIDERS: "100"
+      DEMO_MAX_ORDERS: "300"
+      DEMO_MAX_DURATION_SECONDS: "300"
+      DEMO_RUN_RETENTION_SECONDS: "1800"
+      DEMO_ALLOWED_PRESETS: "quick,standard,stress"
+      CORS_ALLOW_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173"
+      GROQ_API_KEY: ""
+    ports:
+      - "127.0.0.1:8002:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3).read()",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.workers.dispatch_worker"]
+    restart: "no"
+    stop_grace_period: 15s
+    healthcheck:
+      disable: true
+    environment:
+      APP_ENV: development
+      DEBUG: "false"
+      DATABASE_URL: postgresql+asyncpg://demo:demo_ephemeral_password@postgres:5432/tomato_demo
+      REDIS_URL: redis://redis:6379/0
+      OFFER_EXPIRY_SECONDS: "30"
+      RIDER_OFFLINE_TIMEOUT_SECONDS: "60"
+      DISPATCH_RADIUS_KM: "5.0"
+      DISPATCH_WORKER_CONCURRENCY: "16"
+      ENABLE_ROUTE_BATCHING: ${ENABLE_ROUTE_BATCHING:-true}
+      ENABLE_SURGE_AWARE_DISPATCH: ${ENABLE_SURGE_AWARE_DISPATCH:-true}
+      GROQ_API_KEY: ""
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

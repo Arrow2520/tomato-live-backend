@@ -23,3 +23,5 @@ class TrackingSnapshot(BaseModel):
     eta_reason: str
     updated_at: datetime
     timestamp: datetime
+    is_batched: bool = False
+    batch_sequence: int | None = None

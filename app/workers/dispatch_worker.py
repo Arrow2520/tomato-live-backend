@@ -31,6 +31,8 @@ async def run_worker_cycle(
         sessionmaker,
         batch_size=batch_size,
         lease_seconds=settings.dispatch_lease_seconds,
+        redis_client=redis_client,
+        settings=settings,
     )
     if not claims:
         return []

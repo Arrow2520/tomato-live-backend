@@ -5,8 +5,10 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.auth import router as auth_router
+from app.api.demo import router as demo_router
 from app.api.eval import router as eval_router
 from app.api.health import router as health_router
 from app.api.orders import router as orders_router
@@ -21,6 +23,7 @@ from app.core.middleware import RequestIDMiddleware
 from app.database import close_db, init_db
 from app.groq_client import close_groq, init_groq
 from app.redis_client import close_redis, init_redis
+from app.services.demo_service import close_demo_controller, init_demo_controller
 
 logger = logging.getLogger(__name__)
 
@@ -44,10 +47,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         init_db(app, resolved_settings)
         init_redis(app, resolved_settings)
         init_groq(app, resolved_settings)
+        init_demo_controller(app)
         try:
             yield
         finally:
             logger.info("Shutting down Tomato Live API")
+            await close_demo_controller(app)
             await close_groq(app)
             await close_redis(app)
             await close_db(app)
@@ -63,6 +68,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     application.state.settings = resolved_settings
+    cors_origins = resolved_settings.parsed_cors_origins()
+    if cors_origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "Idempotency-Key",
+                "X-Request-ID",
+                "X-Demo-Run-Token",
+            ],
+            expose_headers=[
+                "X-Request-ID",
+                "Retry-After",
+                "X-RateLimit-Limit",
+                "X-RateLimit-Remaining",
+                "X-RateLimit-Reset",
+            ],
+        )
     application.add_middleware(RequestIDMiddleware)
     register_exception_handlers(application)
     application.include_router(health_router)
@@ -73,6 +100,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(riders_router)
     application.include_router(tracking_router)
     application.include_router(support_router)
+    application.include_router(demo_router)
 
     return application
 

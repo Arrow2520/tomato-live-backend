@@ -136,9 +136,9 @@ docker compose -p tomato-bench -f docker-compose.benchmark.yml down -v --remove-
 
 ## Current Feature Status & Remaining Limitations
 
-- **Mandatory M1–M7:** Implemented (M7 live Groq API verification deferred; tested with mocked Groq clients).
+- **Mandatory M1–M7:** Implemented and verified (including live Groq tool calling on both production `eval` and `demo` endpoints: `ai_used=true`, `source=groq_tool_call`).
 - **Good-to-have G1–G2:** Implemented (dispatch race integration tests + reusable 200/300-order simulator & invariant auditor).
-- **Bonus implemented:** Distributed Redis-backed rate limiting (fixed-window Lua, fail-open on Redis outage), route-compatible two-order batching (`ENABLE_ROUTE_BATCHING=false`), and surge-aware dispatch priority (`ENABLE_SURGE_AWARE_DISPATCH=false`).
+- **Bonus implemented:** Distributed Redis-backed rate limiting (fixed-window Lua, fail-open on Redis outage), route-compatible two-order batching (`ENABLE_ROUTE_BATCHING=false` default; enabled in isolated public demo), and surge-aware dispatch priority (`ENABLE_SURGE_AWARE_DISPATCH=false` default; enabled in isolated public demo).
 - **Bottleneck notes:** Single Uvicorn worker handled `180.91 req/s` baseline and `171.36 req/s` batched cleanly on this host; increasing Docker RAM above `2 GiB` and running multiple API workers behind a reverse proxy is recommended only if scaling beyond evaluator workloads (e.g., concurrent SSE streams + high poll rates).
 
 ---
@@ -195,3 +195,22 @@ docker compose -p tomato-bench -f docker-compose.benchmark.yml up --build -d
 
 docker compose -p tomato-bench -f docker-compose.benchmark.yml down -v --remove-orphans
 ```
+
+---
+
+## Phase 10 — Isolated Azure Cloud Stress Benchmark (`Standard_B2als_v2`)
+
+*Synthetic load benchmark executed separately from the local laptop benchmarks above and distinct from real organic production traffic. Ran on an ephemeral isolated Docker Compose stack (`tomato-bench-cloud`, `127.0.0.1:8009`, auto-removed with `down -v`; zero impact on `tomato_eval` or `tomato_demo`).*
+
+- **Hardware / Region:** Azure Linux VM (`centralindia`, Zone 1), `Standard_B2als_v2` (2 vCPU, 4 GiB RAM, AMD Linux), 32 GiB Standard SSD (`E4`), 2 GiB swap.
+- **Workload (`run_id=87c55f915a96`):** 100 moving riders (cap 2), 300 orders, 10 restaurants, 200 customers, 90s arrival window, 5s location pings, baseline nearest-rider dispatch (`batching=false`, `surge=false`), rate limiting enabled.
+- **Completion:** **`300 / 300` delivered in `100.08 s`** (`300/300` created, ready, assigned, and delivered within 120s; `0` queued remaining).
+- **HTTP Traffic & Errors:** `13,066` requests (**`130.55 req/s`**, `3.0 ord/s`), `200: 12,766`, `201: 300`, **`0` unexpected errors**, **`0` HTTP 429s**, **`0` expired offers**, **`0` race conflicts**.
+- **Authoritative DB-Side Latency (`n=300`):**
+  - `READY → first offer`: min `73.2 ms` | **p50 `323.60 ms`** | **p95 `630.41 ms`** | **p99 `714.84 ms`** | max `890.31 ms`
+  - `READY → assigned`: min `434.1 ms` | **p50 `1758.05 ms`** | **p95 `3444.11 ms`** | **p99 `4816.51 ms`** | max `5135.24 ms`
+- **Client-Observed Polling Latency (`0.5s` poll interval):**
+  - `READY → first observed offer`: p50 `913.05 ms` | p95 `2253.63 ms` | p99 `2808.02 ms` | max `4215.14 ms`
+  - `READY → assignment`: p50 `1718.31 ms` | p95 `3444.80 ms` | p99 `4707.32 ms` | max `5435.75 ms`
+- **Invariant Audits:** **`9 / 9` periodic audits passed**, final audit **`ok=True`**, **`0` violations across 10 checks**, max rider capacity `2/2`, `0` duplicate assignments.
+- **VM Utilization (all 13 containers running simultaneously):** RAM `1.4 GiB / 3.8 GiB` (`2.5 GiB` available), Swap `20 KiB / 2.0 GiB`, Disk `6.3 GiB / 30 GiB` (`21%`).

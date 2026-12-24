@@ -31,11 +31,26 @@ Production-oriented food delivery dispatch and live tracking backend for the Acc
 1. Open https://tomato-live-two.vercel.app and verify the green **API Ready** indicator.
 2. Click **Launch Live Simulation** (`Quick Demo`: 10 moving riders, 20 orders, accelerated timings). Larger presets (`Standard Simulation` 100×200 and `Evaluator Stress Test` 100×300) are intentionally disabled on the public demo deployment to protect evaluator resources.
 3. Watch live rider markers on the Kolkata Leaflet/OSM map, KPI counters, latency histogram, dispatch activity feed, orders/riders tables, and the read-only PostgreSQL invariant audit badge.
-4. Click **Inspect** on any order to open the Order Detail Drawer with authenticated SSE live tracking, lifecycle timeline, ETA approximation, and grounded AI support (currently running deterministic fallback until Groq key setup is authorized).
+4. Click **Inspect** on any order to open the Order Detail Drawer with authenticated SSE live tracking, lifecycle timeline, ETA approximation, and live Groq-powered AI support (`source: "groq_tool_call"`, `ai_used: true`, with deterministic fallback if the provider is unavailable).
+
+### Verified Live Groq Tool Calling (Production HTTPS)
+
+Verified with minimal live API calls (1 eval + 1 demo, zero key exposure):
+
+- **Evaluation (`POST /api/support/ask`, `578.0 ms`):** `PLACED` / `PAYMENT_PENDING` order → `ai_used: true`, `source: "groq_tool_call"`, `delay_detected: false`, `delay_reason: "PAYMENT_PENDING"`, `eta_seconds: null`, grounded answer with no invented ETA or delivery status.
+- **Demo (`POST /demo/api/demo/runs/{run_id}/orders/{order_id}/support`, `609.0 ms`):** `DELIVERED` order (run completed `20/20`, `0` violations) → `ai_used: true`, `source: "groq_tool_call"`, `delay_detected: false`, `delay_reason: "DELIVERED"`, `eta_seconds: 0`, grounded answer.
+- **Deterministic fallback:** Previously verified live when `GROQ_API_KEY` was blank (`ai_used: false`, `source: "deterministic_fallback"`) and continuously covered by mocked-failure unit tests.
+
+### Consecutive Demo Verification & Cleanup
+
+- On run exit (`completed`, `failed`, or `cancelled`), after all rider movement/ping tasks stop, `DemoController` removes **only that run's riders** from Redis (`ZREM riders:geo`, `DEL rider:{id}:online rider:{id}:location`) and cancels any orphaned open offers/dispatch jobs belonging to that run (preserving all historical order, payment, and audit records).
+- Verified with two immediately consecutive Quick Demo runs (zero delay between them) over public HTTPS:
+  - **Run 1 (`e055305147ce`):** `11.41 s`, `20/20` delivered, `p50=528.2 ms`, `p95=3043.2 ms`, `0` violations, `online_riders_after=0`
+  - **Run 2 (`7f16a95608b9`):** `11.83 s`, `20/20` delivered, `p50=377.9 ms`, `p95=2925.8 ms`, `expired=0`, `0` violations, `online_riders_after=0`
 
 ### Measured Cloud Stress Benchmark (`Standard_B2als_v2`, Isolated `tomato-bench-cloud`)
 
-*Measured separately from laptop benchmarks in [docs/benchmarks.md](docs/benchmarks.md) on an ephemeral isolated Compose stack (`127.0.0.1:8009`, auto-removed with `down -v`; zero impact on `tomato_eval` or `tomato_demo`):*
+*Synthetic load benchmark — separate from local laptop benchmarks in [docs/benchmarks.md](docs/benchmarks.md) and distinct from organic production traffic. Executed on an ephemeral isolated Compose stack (`127.0.0.1:8009`, auto-removed with `down -v`; zero impact on `tomato_eval` or `tomato_demo`):*
 
 - **Workload:** 100 moving riders (capacity 2), 300 orders, 10 restaurants, 200 customers, 90s arrival window, 5s location pings, baseline nearest-rider dispatch + rate limiting enabled (`run_id=87c55f915a96`).
 - **Completion:** **`300 / 300` delivered in `100.08 s`** (`300/300` created, ready, assigned, and delivered within 120s).
@@ -49,14 +64,19 @@ Production-oriented food delivery dispatch and live tracking backend for the Acc
 - **Invariant Audits:** `9 / 9` periodic audits passed, final audit `ok=True` (**`0` violations across 10 checks**, max capacity `2/2`, `0` duplicate assignments).
 - **VM Utilization (13 containers running during test):** RAM `1.4 GiB / 3.8 GiB` (`2.5 GiB` available), Swap `20 KiB / 2.0 GiB`, Disk `6.3 GiB / 30 GiB` (`21%`).
 
+### Feature Compliance Summary
+
+- **Mandatory M1–M7 (implemented & verified):** M1 JWT auth + RBAC + error envelope, M2 idempotent orders + state machine, M3 Redis GEO + 60s offline detection, M4 async queue-driven nearest-rider dispatch + 30s offers + zero double assignments/capacity violations, M5 SSE live tracking + ETA, M6 raw-body HMAC payment webhooks + payment-gated acceptance, M7 live Groq AI support with local tool calling + deterministic fallback.
+- **Good-to-have G1–G2 (implemented):** G1 dispatch race integration tests, G2 reusable 200/300-order async simulator + read-only DB invariant auditor.
+- **Bonus features (3/3 implemented):** Distributed Redis-backed rate limiting (active on both environments), route-compatible two-order batching, and surge-aware dispatch priority (both default `false` in code; enabled on the isolated public **demo** stack, disabled on **eval** for baseline nearest-rider dispatch).
+
 ### Limitations
 
-- **Live Groq AI:** Both Azure stacks currently run with `GROQ_API_KEY=` (deterministic fallback) pending authorized interactive key setup.
+- **Feature-flag split:** Route batching and surge-aware dispatch default to `false` and remain `false` on the evaluation backend (baseline nearest-rider dispatch); both are enabled in the isolated public demo stack (`quick` preset, max 1 concurrent run).
 - **Process-local demo state:** `DemoController` lives in memory; keep `tomato-demo-api-1` at 1 replica.
-- **Stale rider presence between immediate back-to-back demo runs:** Finished riders retain their 60s Redis presence TTL; launching a second Quick Demo within 60s can trigger one 30s offer timeout + automatic redispatch before delivering all 20/20 orders with 0 violations.
-- **ETA & routes:** Straight-line Haversine approximations (with road factor), not traffic-aware navigation; simulation delivery delays are accelerated.
+- **ETA & simulation timings:** Straight-line Haversine approximations (with road factor), not traffic-aware navigation; simulation pickup/delivery delays are accelerated (benchmarks are synthetic load tests, not real-world courier traffic).
 
-## Current Status — Phase 10C (Cloud Live, Vercel Live, Groq Setup Pending)
+## Current Status — Final Submission Ready (All Phases Complete)
 
 Implemented:
 
@@ -86,9 +106,7 @@ Implemented:
   - Responsive React + TypeScript + Vite + Tailwind CSS + Leaflet operations dashboard in [frontend/](frontend/) featuring Launch Live Simulation presets (`Quick Demo`, `Standard Simulation`, `Evaluator Stress Test`), live moving rider map (with automatic SVG grid fallback), searchable orders/riders tables, authenticated SSE customer live tracking, grounded AI support panel, dispatch activity feed, latency distribution chart, and system architecture page.
   - Isolated local demo Compose stack (`docker-compose.demo.yml`) exposing `http://127.0.0.1:8002` with `ENABLE_DEMO_ENDPOINTS=true` and `GROQ_API_KEY=""`.
 
-Not yet implemented / deferred:
-
-- Live Groq provider verification on Azure (pending authorized interactive `GROQ_API_KEY` entry on the VM; automated tests use mocked Groq clients).
+All phases (1–10D) are complete and verified live in production, including live Groq tool calling on both the evaluation and demo endpoints.
 
 ## Running with Docker Compose
 

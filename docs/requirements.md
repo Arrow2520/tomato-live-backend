@@ -2,7 +2,7 @@
 
 This document captures the mandatory hackathon requirements for **Tomato Live** (Accio India AI Open). It serves as the authoritative contract for all implementation phases.
 
-> **Current Phase:** Phase 9 (Minimal React frontend operations dashboard + gated server-side demo simulation controller). Phases 1–9 are implemented; live Groq API verification and Phase 10 cloud deployment remain pending.
+> **Status:** Submission-ready. Mandatory M1–M7, good-to-have G1–G2, all three bonus features, isolated Azure HTTPS deployment, Vercel frontend, isolated `100×300` cloud stress benchmark (`300/300` in `100.08 s`, `0` violations), consecutive demo cleanup, and live Groq tool calling are all implemented and verified.
 
 ---
 

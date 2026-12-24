@@ -5,8 +5,58 @@ Production-oriented food delivery dispatch and live tracking backend for the Acc
 - Mandatory hackathon requirements: [docs/requirements.md](docs/requirements.md)
 - Architecture decisions: [docs/architecture.md](docs/architecture.md)
 - Measured benchmark results: [docs/benchmarks.md](docs/benchmarks.md)
+- Azure production deployment guide: [deploy/README.md](deploy/README.md)
 
-## Current Status — Phase 9 (Operations Frontend & Interactive Demo Controller)
+## Live Production Deployment (Phase 10)
+
+| Service | Public URL |
+| --- | --- |
+| **Live Operations Dashboard (Vercel Free Plan)** | https://tomato-live-two.vercel.app |
+| **Evaluation Backend API (root, all mandatory routes)** | https://tomato-live-arrow.centralindia.cloudapp.azure.com |
+| **Swagger / OpenAPI Docs** | https://tomato-live-arrow.centralindia.cloudapp.azure.com/docs |
+| **Service Discovery Root (`GET /`)** | https://tomato-live-arrow.centralindia.cloudapp.azure.com/ |
+| **Demo Backend (allowlisted `/demo/*` only)** | https://tomato-live-arrow.centralindia.cloudapp.azure.com/demo |
+
+### Deployment Architecture
+
+- **Azure for Students Linux VM (`centralindia`, Zone 1):** Ubuntu Server 24.04 LTS x86-64, `Standard_B2als_v2` (2 vCPU, 4 GiB RAM), 32 GiB Standard SSD (`E4`), Static Standard Public IPv4 (`98.70.41.92`, DNS label `tomato-live-arrow`), 2 GiB swap cushion, UFW + Azure NSG (`80/tcp`, `443/tcp`, `443/udp`, SSH `22/tcp` restricted to trusted IP `/32`; **no public DB, Redis, or app ports**).
+- **Caddy 2.9 Reverse Proxy (`tomato-proxy`):** Automatic Let's Encrypt **TLSv1.3**, HSTS + security headers, `2MB` request-body limit, rotated JSON logs, and `flush_interval -1` on SSE routes. Fixed internal IP `172.30.0.10` trusted by Uvicorn `--proxy-headers`.
+- **Two Logically Isolated Backend Stacks:**
+  - `tomato-eval` (`eval_internal`): FastAPI + dispatch worker + PostgreSQL 16 + Redis 7. `ENABLE_EVAL_ENDPOINTS=true`, `ENABLE_DEMO_ENDPOINTS=false`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, nearest-rider baseline (`batching=false`, `surge=false`), distributed rate limiting enabled.
+  - `tomato-demo` (`demo_internal`): Separate FastAPI + worker + PostgreSQL 16 + Redis 7 + independent JWT/webhook secrets. Exposed **only** via Caddy `/demo/{health,health/ready,api/demo/*}` allowlist (`/demo/api/eval/*`, `/demo/api/payments/*`, `/demo/api/orders/*`, `/demo/api/auth/*` return `404`). Route batching and surge priority enabled; publicly restricted to `DEMO_ALLOWED_PRESETS=quick`, `DEMO_MAX_CONCURRENT_RUNS=1`.
+- **Vercel Frontend:** React/Vite SPA built from `frontend/` (`VITE_API_BASE_URL=https://tomato-live-arrow.centralindia.cloudapp.azure.com/demo`), strict non-credentialed CORS allowlist.
+
+### Using the Live Frontend Simulation
+
+1. Open https://tomato-live-two.vercel.app and verify the green **API Ready** indicator.
+2. Click **Launch Live Simulation** (`Quick Demo`: 10 moving riders, 20 orders, accelerated timings). Larger presets (`Standard Simulation` 100×200 and `Evaluator Stress Test` 100×300) are intentionally disabled on the public demo deployment to protect evaluator resources.
+3. Watch live rider markers on the Kolkata Leaflet/OSM map, KPI counters, latency histogram, dispatch activity feed, orders/riders tables, and the read-only PostgreSQL invariant audit badge.
+4. Click **Inspect** on any order to open the Order Detail Drawer with authenticated SSE live tracking, lifecycle timeline, ETA approximation, and grounded AI support (currently running deterministic fallback until Groq key setup is authorized).
+
+### Measured Cloud Stress Benchmark (`Standard_B2als_v2`, Isolated `tomato-bench-cloud`)
+
+*Measured separately from laptop benchmarks in [docs/benchmarks.md](docs/benchmarks.md) on an ephemeral isolated Compose stack (`127.0.0.1:8009`, auto-removed with `down -v`; zero impact on `tomato_eval` or `tomato_demo`):*
+
+- **Workload:** 100 moving riders (capacity 2), 300 orders, 10 restaurants, 200 customers, 90s arrival window, 5s location pings, baseline nearest-rider dispatch + rate limiting enabled (`run_id=87c55f915a96`).
+- **Completion:** **`300 / 300` delivered in `100.08 s`** (`300/300` created, ready, assigned, and delivered within 120s).
+- **Throughput / Errors:** `13,066` HTTP requests (`130.55 req/s`, `3.0 ord/s`), **`0` unexpected errors**, **`0` HTTP 429s**, **`0` expired offers**, **`0` race conflicts**.
+- **Authoritative DB Latency (`n=300`):**
+  - `READY → first offer`: p50 **`323.60 ms`**, p95 **`630.41 ms`**, p99 **`714.84 ms`**, max `890.31 ms`
+  - `READY → assigned`: p50 **`1758.05 ms`**, p95 **`3444.11 ms`**, p99 **`4816.51 ms`**, max `5135.24 ms`
+- **Client-Observed Polling Latency (`0.5s` poll interval):**
+  - `READY → first observed offer`: p50 `913.05 ms`, p95 `2253.63 ms`, p99 `2808.02 ms`, max `4215.14 ms`
+  - `READY → assignment`: p50 `1718.31 ms`, p95 `3444.80 ms`, p99 `4707.32 ms`, max `5435.75 ms`
+- **Invariant Audits:** `9 / 9` periodic audits passed, final audit `ok=True` (**`0` violations across 10 checks**, max capacity `2/2`, `0` duplicate assignments).
+- **VM Utilization (13 containers running during test):** RAM `1.4 GiB / 3.8 GiB` (`2.5 GiB` available), Swap `20 KiB / 2.0 GiB`, Disk `6.3 GiB / 30 GiB` (`21%`).
+
+### Limitations
+
+- **Live Groq AI:** Both Azure stacks currently run with `GROQ_API_KEY=` (deterministic fallback) pending authorized interactive key setup.
+- **Process-local demo state:** `DemoController` lives in memory; keep `tomato-demo-api-1` at 1 replica.
+- **Stale rider presence between immediate back-to-back demo runs:** Finished riders retain their 60s Redis presence TTL; launching a second Quick Demo within 60s can trigger one 30s offer timeout + automatic redispatch before delivering all 20/20 orders with 0 violations.
+- **ETA & routes:** Straight-line Haversine approximations (with road factor), not traffic-aware navigation; simulation delivery delays are accelerated.
+
+## Current Status — Phase 10C (Cloud Live, Vercel Live, Groq Setup Pending)
 
 Implemented:
 
@@ -33,13 +83,12 @@ Implemented:
 - **Phase 9 frontend & gated demo controller:**
   - Server-side `/api/demo/*` controller (`app/api/demo.py`, `app/services/demo_service.py`) reusing `scripts/simulator.py::SimulationEngine` directly behind `ENABLE_DEMO_ENDPOINTS=false` (returns `404` when disabled; single-instance process-local run state; run-scoped `X-Demo-Run-Token` header auth; zero exposed actor JWTs or secrets).
   - Explicit non-wildcard CORS allowlist (`CORS_ALLOW_ORIGINS`).
-  - Responsive React + TypeScript + Vite + Tailwind CSS + Leaflet operations dashboard in [frontend/](file:///D:/Arko_Work/tomato-live-backend/frontend) featuring Launch Live Simulation presets (`Quick Demo`, `Standard Simulation`, `Evaluator Stress Test`), live moving rider map (with automatic SVG grid fallback), searchable orders/riders tables, authenticated SSE customer live tracking, grounded AI support panel, dispatch activity feed, latency distribution chart, and system architecture page.
+  - Responsive React + TypeScript + Vite + Tailwind CSS + Leaflet operations dashboard in [frontend/](frontend/) featuring Launch Live Simulation presets (`Quick Demo`, `Standard Simulation`, `Evaluator Stress Test`), live moving rider map (with automatic SVG grid fallback), searchable orders/riders tables, authenticated SSE customer live tracking, grounded AI support panel, dispatch activity feed, latency distribution chart, and system architecture page.
   - Isolated local demo Compose stack (`docker-compose.demo.yml`) exposing `http://127.0.0.1:8002` with `ENABLE_DEMO_ENDPOINTS=true` and `GROQ_API_KEY=""`.
 
 Not yet implemented / deferred:
 
-- Live Groq provider verification (awaiting separate authorization; automated tests use mocked Groq clients).
-- Phase 10 cloud deployment (Vercel frontend + managed Postgres/Redis + containerized API/worker).
+- Live Groq provider verification on Azure (pending authorized interactive `GROQ_API_KEY` entry on the VM; automated tests use mocked Groq clients).
 
 ## Running with Docker Compose
 

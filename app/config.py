@@ -129,6 +129,8 @@ class Settings(BaseSettings):
 
     # Explicit CORS allowlist (comma-separated origins; never wildcard with credentials)
     cors_allow_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    # Optional public frontend URL advertised by GET /
+    frontend_url: str | None = None
 
     # Interactive demo simulation controller (disabled by default; independent of eval mode)
     enable_demo_endpoints: bool = False
@@ -155,7 +157,7 @@ class Settings(BaseSettings):
             name.strip().lower() for name in self.demo_allowed_presets.split(",") if name.strip()
         ]
 
-    @field_validator("groq_api_key", mode="before")
+    @field_validator("groq_api_key", "frontend_url", mode="before")
     @classmethod
     def _empty_string_to_none(cls, value: str | None) -> str | None:
         if isinstance(value, str) and not value.strip():

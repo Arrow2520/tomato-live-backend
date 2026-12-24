@@ -521,6 +521,20 @@ export default function App() {
                         );
                       })}
                     </div>
+                    {demoConfig &&
+                      FALLBACK_PRESETS.some(
+                        (fp) => !demoConfig.presets.some((dp) => dp.name === fp.name)
+                      ) && (
+                        <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-[11px] leading-relaxed text-amber-900">
+                          <span className="font-semibold">Unavailable on this deployment:</span>{" "}
+                          {FALLBACK_PRESETS.filter(
+                            (fp) => !demoConfig.presets.some((dp) => dp.name === fp.name)
+                          )
+                            .map((fp) => `${fp.label} (${fp.riders}×${fp.orders})`)
+                            .join(", ")}{" "}
+                          — restricted to protect evaluator resources.
+                        </div>
+                      )}
                   </div>
                 </div>
               </div>

@@ -8,6 +8,22 @@ import pytest
 from app.config import Settings
 
 
+async def test_service_root_returns_links(client: httpx.AsyncClient) -> None:
+    response = await client.get("/")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["service"] == "Tomato Live API"
+    assert body["status"] == "ok"
+    assert body["docs"] == "/docs"
+    assert body["redoc"] == "/redoc"
+    assert body["openapi"] == "/openapi.json"
+    assert body["health"] == "/health"
+    assert body["readiness"] == "/health/ready"
+    assert "frontend_url" in body
+    assert body["github"] == "https://github.com/Arrow2520/tomato-live-backend"
+
+
 async def test_health_liveness_returns_ok(client: httpx.AsyncClient) -> None:
     response = await client.get("/health")
 

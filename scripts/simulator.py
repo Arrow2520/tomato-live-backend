@@ -337,6 +337,17 @@ class SimulationEngine:
         state = self._orders.get(order_id)
         return state.customer_token if state is not None else None
 
+    def get_rider_ids(self) -> list[str]:
+        """Return rider UUID strings provisioned during this run."""
+        ids = list(self._rider_ids)
+        if not ids and self._riders:
+            ids = [r.id for r in self._riders]
+        return ids
+
+    def get_customer_ids(self) -> list[str]:
+        """Return customer UUID strings provisioned during this run."""
+        return list(self._customer_ids)
+
     async def _emit(self, event_type: str, **data: Any) -> None:
         if self._progress_callback is None:
             return

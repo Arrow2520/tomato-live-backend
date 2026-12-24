@@ -113,6 +113,7 @@ async def create_demo_run(
         seed=payload.seed,
         settings=settings,
         sessionmaker=sessionmaker,
+        redis_client=redis_client,
     )
     return DemoRunCreateResponse(
         run_id=run.run_id,

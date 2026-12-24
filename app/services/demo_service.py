@@ -32,13 +32,21 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import FastAPI
-from sqlalchemy import func, select
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.core.exceptions import AppError
-from app.models.order import Offer, OfferStatus, Order
+from app.models.order import (
+    DispatchJob,
+    DispatchJobStatus,
+    Offer,
+    OfferStatus,
+    Order,
+)
 from app.schemas.demo import (
     DemoBatchSurgeStats,
     DemoOrderSummary,
@@ -48,6 +56,7 @@ from app.schemas.demo import (
     DemoRunStatus,
     DemoRunStatusResponse,
 )
+from app.services.location_service import remove_rider_locations
 
 logger = logging.getLogger(__name__)
 
@@ -283,6 +292,7 @@ class DemoController:
         seed: int,
         settings: Settings,
         sessionmaker: async_sessionmaker[AsyncSession] | None = None,
+        redis_client: Redis | None = None,
     ) -> DemoRunState:
         if not settings.enable_eval_endpoints:
             raise AppError(
@@ -409,6 +419,13 @@ class DemoController:
                     state.status = "failed"
                     state.error_message = f"{type(exc).__name__}: {exc}"
                 finally:
+                    # engine.run() has already signalled stop_event and awaited all rider
+                    # ping tasks and order tasks before returning here.
+                    await _cleanup_demo_run_resources(
+                        state=state,
+                        redis_client=redis_client,
+                        sessionmaker=sessionmaker,
+                    )
                     state.finished_at = datetime.now(tz=UTC)
                     if state.duration_seconds is None:
                         state.duration_seconds = round(
@@ -426,7 +443,6 @@ class DemoController:
                     state.notify_subscribers_done()
 
             state.task = asyncio.create_task(_runner())
-            _ = sessionmaker
             return state
 
     def _apply_event(self, state: DemoRunState, ev: SimulationEvent) -> None:
@@ -596,6 +612,96 @@ class DemoController:
             result=run.result,
             error_message=run.error_message,
         )
+
+
+async def _cleanup_demo_run_resources(
+    *,
+    state: DemoRunState,
+    redis_client: Redis | None,
+    sessionmaker: async_sessionmaker[AsyncSession] | None,
+) -> None:
+    """Safely remove ONLY this simulation run's Redis rider presence/GEO entries
+    and cancel any orphaned open offers/dispatch jobs from interrupted runs.
+
+    Preserves all historical order, payment, offer, and audit records. Never
+    flushes Redis or modifies unrelated actors/evaluation data.
+    """
+    raw_rider_ids: set[str] = set(state.riders.keys())
+    raw_customer_ids: set[str] = set(state.customer_ids)
+    if state.engine is not None:
+        raw_rider_ids.update(state.engine.get_rider_ids())
+        raw_customer_ids.update(state.engine.get_customer_ids())
+
+    for rider in state.riders.values():
+        rider.online = False
+
+    rider_uuids: list[UUID] = []
+    for rid in raw_rider_ids:
+        with contextlib.suppress(ValueError):
+            rider_uuids.append(UUID(rid))
+
+    if redis_client is not None and rider_uuids:
+        try:
+            await remove_rider_locations(redis_client, rider_uuids)
+            logger.info(
+                "Cleaned up demo run Redis rider entries",
+                extra={"run_id": state.run_id, "rider_count": len(rider_uuids)},
+            )
+        except (RedisError, OSError, TypeError) as exc:
+            logger.warning(
+                "Failed to clean up demo run Redis rider entries",
+                extra={"run_id": state.run_id, "error": type(exc).__name__},
+            )
+
+    customer_uuids: list[UUID] = []
+    for cid in raw_customer_ids:
+        with contextlib.suppress(ValueError):
+            customer_uuids.append(UUID(cid))
+
+    if sessionmaker is not None and customer_uuids:
+        try:
+            order_id_subq = select(Order.id).where(Order.customer_id.in_(customer_uuids))
+            async with sessionmaker() as session:
+                offer_res = await session.execute(
+                    update(Offer)
+                    .where(
+                        Offer.order_id.in_(order_id_subq),
+                        Offer.status == OfferStatus.PENDING,
+                    )
+                    .values(status=OfferStatus.CANCELLED, cancelled_at=func.now())
+                )
+                job_res = await session.execute(
+                    update(DispatchJob)
+                    .where(
+                        DispatchJob.order_id.in_(order_id_subq),
+                        DispatchJob.status.in_(
+                            (DispatchJobStatus.PENDING, DispatchJobStatus.PROCESSING)
+                        ),
+                    )
+                    .values(
+                        status=DispatchJobStatus.CANCELLED,
+                        lease_token=None,
+                        lease_expires_at=None,
+                        last_error=f"Cancelled on demo run {state.run_id} exit ({state.status}).",
+                    )
+                )
+                await session.commit()
+                cancelled_offers = int(offer_res.rowcount or 0)
+                cancelled_jobs = int(job_res.rowcount or 0)
+                if cancelled_offers or cancelled_jobs:
+                    logger.info(
+                        "Cancelled orphaned demo offers/dispatch jobs on run exit",
+                        extra={
+                            "run_id": state.run_id,
+                            "cancelled_offers": cancelled_offers,
+                            "cancelled_jobs": cancelled_jobs,
+                        },
+                    )
+        except (SQLAlchemyError, OSError, ValueError) as exc:
+            logger.warning(
+                "Failed to cancel orphaned demo offers/dispatch jobs",
+                extra={"run_id": state.run_id, "error": type(exc).__name__},
+            )
 
 
 async def _query_batch_surge_stats(

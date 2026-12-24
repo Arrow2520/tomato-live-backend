@@ -321,9 +321,11 @@ export function OrderDetailDrawer({ runId, runToken, order, onClose }: OrderDeta
                 <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-neutral-600 border border-neutral-200">
                   {supportResp.facts.status}
                 </span>
-                <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-neutral-600 border border-neutral-200">
-                  {supportResp.delay_reason}
-                </span>
+                {supportResp.delay_reason !== supportResp.facts.status && (
+                  <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-neutral-600 border border-neutral-200">
+                    {supportResp.delay_reason}
+                  </span>
+                )}
               </div>
               <p className="leading-relaxed text-neutral-800">{supportResp.answer}</p>
               <div className="flex flex-wrap gap-3 text-[10px] text-neutral-500">

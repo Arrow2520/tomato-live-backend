@@ -3,7 +3,8 @@
 Production-oriented food delivery dispatch and live tracking backend for the Accio India AI Open hackathon.
 
 - Mandatory hackathon requirements: [docs/requirements.md](docs/requirements.md)
-- Architecture decisions: [docs/architecture.md](docs/architecture.md)
+- System architecture overview (diagrams, data model, concurrency, trade-offs): [ARCHITECTURE.md](ARCHITECTURE.md)
+- Detailed phase-by-phase architecture notes: [docs/architecture.md](docs/architecture.md)
 - Measured benchmark results: [docs/benchmarks.md](docs/benchmarks.md)
 - Azure production deployment guide: [deploy/README.md](deploy/README.md)
 
@@ -108,13 +109,77 @@ Implemented:
 
 All phases (1–10D) are complete and verified live in production, including live Groq tool calling on both the evaluation and demo endpoints.
 
-## Running with Docker Compose
+## Local Setup & `.env.example` Configuration
+
+1. Copy the safe environment template (`.env` is gitignored — never commit real secrets):
+
+```bash
+cp .env.example .env
+```
+
+2. Update the placeholder values in `.env`:
+   - `JWT_SECRET`: generate a random secret (`openssl rand -hex 32` or Python `secrets.token_hex(32)`).
+   - `PAYMENT_WEBHOOK_SECRET`: set a unique secret (use `whsec_aiopen_r2_test` **only** when `ENABLE_EVAL_ENDPOINTS=true` for automated evaluation).
+   - `ENABLE_EVAL_ENDPOINTS`: set `true` locally when testing `POST /api/eval/actors` (defaults to `false`).
+   - `GROQ_API_KEY`: optional — leave blank to use deterministic fallback (`source: "deterministic_fallback"`), or supply a Groq key for live tool calling (`source: "groq_tool_call"`).
+   - For Docker Compose, `DATABASE_URL` and `REDIS_URL` are automatically overridden to the internal `postgres` and `redis` service hosts.
+
+3. Build and start the stack:
 
 ```bash
 docker compose config --quiet
 docker compose up --build -d
 docker compose ps
 ```
+
+4. Verify locally at `http://localhost:8000/health`, `http://localhost:8000/health/ready`, and `http://localhost:8000/docs`.
+
+## Test Login & Evaluation Actor Provisioning
+
+### Standard Auth Flow (`POST /api/auth/register` & `POST /api/auth/login`)
+
+```bash
+# Register a customer (roles: CUSTOMER, RESTAURANT, RIDER, ADMIN)
+curl -X POST http://localhost:8000/api/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email":"demo-customer@example.com","password":"StrongPassword123!","role":"CUSTOMER"}'
+
+# Log in to obtain a Bearer JWT access token
+curl -X POST http://localhost:8000/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"demo-customer@example.com","password":"StrongPassword123!"}'
+```
+
+### Automated Evaluation Actor Provisioning (`POST /api/eval/actors`)
+
+Requires `ENABLE_EVAL_ENDPOINTS=true` (returns `404` when disabled). Provisions synthetic riders (seeded into Redis GEO), restaurants, and customers with ready-to-use Bearer JWTs:
+
+```bash
+curl -X POST http://localhost:8000/api/eval/actors \
+  -H "Content-Type: application/json" \
+  -d '{
+    "riders": 10,
+    "restaurants": 5,
+    "customers": 20,
+    "near": {"lat": 22.5726, "lng": 88.3639},
+    "rider_capacity": 2
+  }'
+```
+
+Response returns `{"riders": [{"id": "...", "token": "...", "capacity": 2}], "restaurants": [{"id": "...", "token": "..."}], "customers": [{"id": "...", "token": "..."}]}`.
+
+## Transparent AI Usage Log
+
+### Runtime AI (Application Feature — `POST /api/support/ask`)
+
+- **Provider & model:** Groq Cloud via official `AsyncGroq` SDK (`openai/gpt-oss-20b`, configurable via `GROQ_MODEL`, `max_retries=0`, `timeout=10s`).
+- **Scope & grounding:** Single tool-calling request selecting the strict local `get_order_context` tool (`{"intent": "WHERE_IS_ORDER" | "WHY_LATE" | "BOTH" | "UNSUPPORTED"}`, `additionalProperties: false`). No customer emails, raw coordinates, credentials, or order UUIDs are sent to Groq.
+- **Anti-hallucination guardrail:** Customer-facing answers are rendered deterministically from authoritative PostgreSQL/Redis order facts and delay classifications (`source: "groq_tool_call"`, `ai_used: true`). Missing credentials or provider failures fall back transparently (`source: "deterministic_fallback"`, `ai_used: false`).
+
+### Development-Time AI Assistance
+
+- **Coding & review assistant:** Google Antigravity (`agy`) assisted with architecture review, scaffolding, test authoring, refactoring, benchmarking scripts, debugging concurrency issues (including the Phase 8 PostgreSQL `FOR NO KEY UPDATE` deadlock fix and Phase 10D demo rider cleanup), React/TypeScript dashboard implementation, deployment configuration, and documentation.
+- **Verification & accountability:** All application contracts, database constraints, migrations, unit/integration tests, live Azure HTTPS smoke tests, the isolated `100×300` cloud stress benchmark, browser checks, and live Groq verification were executed and verified directly against real code and infrastructure. No fabricated test or benchmark numbers are included anywhere in this repository.
 
 ## Phase 6 Configuration
 

@@ -1,0 +1,89 @@
+# Production Caddyfile for Tomato Live (Azure Linux VM + DNS label).
+# - Obtains and renews a trusted TLS certificate automatically for {$SITE_DOMAIN}.
+# - Serves ALL mandatory evaluation endpoints at the root of the hostname (`eval-api:8000`).
+# - Exposes ONLY the allowlisted demo controller routes under `/demo/*` (`demo-api:8000`).
+#   Internal `/demo/api/eval/*`, `/demo/api/payments/*`, `/demo/api/orders/*`, etc. return 404.
+# - Disables buffering (`flush_interval -1`) on SSE routes.
+
+{
+	email {$ACME_EMAIL}
+	admin off
+}
+
+{$SITE_DOMAIN} {
+	request_body {
+		max_size 2MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MiB
+			roll_keep 5
+			roll_keep_for 168h
+		}
+		format json
+	}
+
+	# Redirect /demo/docs cleanly to the real evaluation Swagger UI.
+	redir /demo/docs /docs 302
+
+	# Demo stack: strip `/demo` prefix and allowlist ONLY public demo endpoints.
+	handle_path /demo/* {
+		# Health checks
+		@demo_health path /health /health/ready
+		handle @demo_health {
+			reverse_proxy demo-api:8000
+		}
+
+		# Aggregate & selected-order SSE streams (never buffer)
+		@demo_sse {
+			method GET
+			path /api/demo/runs/*/events /api/demo/runs/*/orders/*/track
+		}
+		handle @demo_sse {
+			reverse_proxy demo-api:8000 {
+				flush_interval -1
+			}
+		}
+
+		# Demo controller REST API (config, launch, status, stop, grounded support proxy)
+		@demo_api path /api/demo/config /api/demo/runs /api/demo/runs/*
+		handle @demo_api {
+			reverse_proxy demo-api:8000
+		}
+
+		# Block internal demo endpoints (/api/eval/*, /api/payments/*, /api/orders/*, etc.)
+		handle {
+			respond "Not Found" 404
+		}
+	}
+
+	# Defense in depth: /api/demo/* is disabled on the eval stack too.
+	handle /api/demo/* {
+		respond "Not Found" 404
+	}
+
+	# Evaluation SSE tracking stream (never buffer)
+	@eval_sse {
+		method GET
+		path /api/orders/*/track
+	}
+	handle @eval_sse {
+		reverse_proxy eval-api:8000 {
+			flush_interval -1
+		}
+	}
+
+	# All mandatory evaluation routes & OpenAPI docs at root
+	handle {
+		reverse_proxy eval-api:8000
+	}
+}

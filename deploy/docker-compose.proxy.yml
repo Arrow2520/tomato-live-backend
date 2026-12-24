@@ -1,0 +1,48 @@
+# Production Caddy reverse-proxy stack for Tomato Live (Phase 10).
+# Creates the shared external-facing `tomato_proxy` network with a fixed IP
+# for Caddy so Uvicorn can safely trust `--forwarded-allow-ips=172.30.0.10`.
+#
+# Run from repo root:
+#   docker compose -f deploy/docker-compose.proxy.yml --env-file deploy/.env.proxy up -d
+
+name: tomato-proxy
+
+services:
+  caddy:
+    image: caddy:2.9-alpine
+    container_name: tomato-caddy
+    restart: unless-stopped
+    mem_limit: 128m
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      SITE_DOMAIN: ${SITE_DOMAIN:?Set SITE_DOMAIN in deploy/.env.proxy}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL in deploy/.env.proxy}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - caddy_logs:/var/log/caddy
+    networks:
+      tomato_proxy:
+        ipv4_address: 172.30.0.10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  tomato_proxy:
+    name: tomato_proxy
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  caddy_data:
+  caddy_config:
+  caddy_logs:

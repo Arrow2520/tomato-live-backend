@@ -242,6 +242,12 @@ frontend/coverage/
 frontend/.env
 frontend/.env.*
 !frontend/.env.example
+!frontend/.env.production.example
+
+# Deployment env templates & local database backups
+!deploy/.env.*.example
+backups/
+*.dump
 
 # Debug logs
 npm-debug.log*

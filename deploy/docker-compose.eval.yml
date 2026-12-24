@@ -1,0 +1,195 @@
+# Production Evaluation stack for Tomato Live (Phase 10).
+# Serves all mandatory hackathon routes at the root of the backend hostname via Caddy.
+# Database, Redis, and worker stay strictly on `eval_internal` (zero host ports exposed).
+#
+# Run from repo root:
+#   docker compose -f deploy/docker-compose.eval.yml --env-file deploy/.env.eval up -d --build
+
+name: tomato-eval
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 512m
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - max_connections=60
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tomato_eval}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/.env.eval}
+      POSTGRES_DB: ${POSTGRES_DB:-tomato_eval}
+    volumes:
+      - eval_postgres_data:/var/lib/postgresql/data
+    networks:
+      - eval_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tomato_eval} -d ${POSTGRES_DB:-tomato_eval}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    mem_limit: 192m
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - eval_redis_data:/data
+    networks:
+      - eval_internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  migrate:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: tomato-live-backend:prod
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    healthcheck:
+      disable: true
+    env_file:
+      - path: .env.eval
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato_eval}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato_eval}
+      REDIS_URL: redis://redis:6379/0
+    networks:
+      - eval_internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: tomato-live-backend:prod
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --proxy-headers
+      - --forwarded-allow-ips=172.30.0.10
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file:
+      - path: .env.eval
+        required: false
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato_eval}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato_eval}
+      REDIS_URL: redis://redis:6379/0
+      ENABLE_EVAL_ENDPOINTS: "true"
+      ENABLE_DEMO_ENDPOINTS: "false"
+    networks:
+      eval_internal:
+      tomato_proxy:
+        aliases:
+          - eval-api
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3).read()",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  worker:
+    image: tomato-live-backend:prod
+    command: ["python", "-m", "app.workers.dispatch_worker"]
+    restart: unless-stopped
+    mem_limit: 512m
+    stop_grace_period: 15s
+    healthcheck:
+      disable: true
+    env_file:
+      - path: .env.eval
+        required: false
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-tomato_eval}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-tomato_eval}
+      REDIS_URL: redis://redis:6379/0
+      ENABLE_EVAL_ENDPOINTS: "true"
+      ENABLE_DEMO_ENDPOINTS: "false"
+    networks:
+      - eval_internal
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  eval_internal:
+    name: eval_internal
+    driver: bridge
+    internal: true
+  tomato_proxy:
+    external: true
+    name: tomato_proxy
+
+volumes:
+  eval_postgres_data:
+  eval_redis_data:
